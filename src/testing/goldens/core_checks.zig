@@ -9959,3 +9959,80 @@ test "a selection survives scrolling, maps scrolled points, and crosses rich spa
     try testing.expectEqualStrings("ain bol", clipboard.written());
     try testing.expectEqual(internals.lifecycle.Lifecycle.running, app.guard.lifecycle);
 }
+
+const SelectRow = struct {
+    index: u32,
+
+    pub const row_height: f32 = 20;
+    const labels = [_][]const u8{ "row zero", "row one", "row two", "row three" };
+
+    pub fn render(self: SelectRow, cx: *Cx) void {
+        const label = if (self.index < labels.len) labels[self.index] else "row later";
+        cx.render(ui.text(label, .{ .selectable = true }));
+    }
+};
+
+const ListSelectApp = gooey.App(struct {}, listSelectRender, .{
+    .keymap = gooey.keymaps.text_default,
+    .title = "List select",
+    .width = 300,
+    .height = 200,
+    .limits = .small,
+});
+
+fn listSelectRender(cx: *Cx) void {
+    cx.render(components.List(SelectRow){ .key = "rows", .count = 100 });
+}
+
+// Goal: a selection in a virtual list's rows lives as long as its rows are built. Method:
+// select a word in one row, rebuild, drag across rows and copy, then scroll the rows out
+// of view so the list stops building them.
+test "a selection in a virtual list survives rebuilds, spans rows, and clears when they unmount" {
+    const app = try testing.allocator.create(ListSelectApp);
+    defer testing.allocator.destroy(app);
+    try app.initHeadless(testing.allocator, testing.io, .{ .scale_factor = 1 });
+    defer app.deinitHeadless();
+    var clipboard: RecordingClipboard = .{};
+    app.window.clipboard.service = .{
+        .context = &clipboard,
+        .read = RecordingClipboard.read,
+        .write = RecordingClipboard.write,
+    };
+    var now: u64 = 0;
+    app.tick(now);
+    app.window.render_requested = true;
+    now += 1;
+    app.tick(now);
+    const two = scrollTextPoint(app, "row two", 5).?;
+    pushPointer(app, .down, two.x, two.y, 2, false);
+    pushPointer(app, .up, two.x, two.y, 2, false);
+    now += 1;
+    app.tick(now);
+    app.window.render_requested = true;
+    now += 1;
+    app.tick(now);
+    selectKey(app, &now, .c, true);
+    try testing.expectEqualStrings("two", clipboard.written());
+
+    const one = scrollTextPoint(app, "row one", 4).?;
+    const three = scrollTextPoint(app, "row three", 3).?;
+    pushPointer(app, .down, one.x, one.y, 1, false);
+    pushPointer(app, .drag, three.x, three.y, 0, false);
+    pushPointer(app, .up, three.x, three.y, 1, false);
+    selectKey(app, &now, .c, true);
+    try testing.expectEqualStrings("one\nrow two\nrow", clipboard.written());
+
+    const direction: f32 = if (internals.window.wheel_delta_inverted) -1 else 1;
+    for (0..20) |_| {
+        app.window.queue.push(.{ .input = .{ .scroll = .{
+            .position = .{ .x = 50, .y = 100 },
+            .delta = .{ .x = 0, .y = 400 * direction },
+            .modifiers = .{},
+        } } });
+        now += 1;
+        app.tick(now);
+    }
+    try testing.expectEqual(@as(?@TypeOf(one), null), scrollTextPoint(app, "row one", 4));
+    try testing.expect(!app.window.text_selection.active());
+    try testing.expectEqual(internals.lifecycle.Lifecycle.running, app.guard.lifecycle);
+}
