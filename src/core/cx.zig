@@ -513,6 +513,7 @@ pub const Cx = opaque {
         const color: element.ColorToken = style.color orelse .text;
         node.text_color = color.resolve(window.theme);
         node.font_size = size;
+        node.selectable = style.selectable;
         node.family = style.family;
         node.variant = text_mod.FontVariant.init(style.weight, style.italic);
         assert(node.kind == .text);
@@ -1042,6 +1043,7 @@ fn addNode(window: *Window, kind: window_mod.NodeKind, node_id: ElementId) u32 {
         .spans = .empty,
         .text_color = records.Color.transparent,
         .font_size = 0,
+        .selectable = false,
         .family = .app,
         .variant = .regular,
         .paint_fn = null,

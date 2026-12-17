@@ -11,6 +11,7 @@ const jobs_mod = @import("jobs.zig");
 const retained_mod = @import("retained.zig");
 const text_engine = @import("text_engine.zig");
 const clipboard_mod = @import("clipboard.zig");
+const text_selection_mod = @import("text_selection.zig");
 const element = @import("element.zig");
 const limits_mod = @import("limits.zig");
 const layout_mod = @import("../layout/layout.zig");
@@ -109,6 +110,8 @@ pub const Node = struct {
     spans: SpanRange,
     text_color: records.Color,
     font_size: u16,
+    /// A text the pointer may select (`ui.Text.selectable`).
+    selectable: bool,
     family: text_mod.FontFamily,
     variant: text_mod.FontVariant,
     paint_fn: ?*const fn (data: *const anyopaque, painter: *anyopaque) void,
@@ -622,6 +625,8 @@ pub const Window = struct {
     scroll_drag: ElementId,
     capture: Capture,
     drag: Drag,
+    /// The one static-text selection; see text_selection.zig.
+    text_selection: text_selection_mod.TextSelection,
     /// Fingers on a touch screen, the gesture they make, and a scroll box's fling.
     touch: touch_mod.Tracker,
     pointer: ?struct { x: f32, y: f32 },
@@ -870,6 +875,7 @@ pub fn reopen(self: *Window, kind: u8) void {
     self.scroll_drag = .root;
     self.capture = Capture.none;
     self.drag = Drag.idle;
+    self.text_selection = .none;
     self.touch.reset();
     self.pointer = null;
     self.quit_requested = false;
@@ -932,6 +938,7 @@ pub noinline fn initInPlace(self: *Window, gpa: std.mem.Allocator, options: *con
     self.scroll_drag = .root;
     self.capture = Capture.none;
     self.drag = Drag.idle;
+    self.text_selection = .none;
     self.pointer = null;
     self.phase = .idle;
     self.frame_in_flight = .init(false);
@@ -1002,6 +1009,9 @@ fn initBuildStorage(self: *Window, gpa: std.mem.Allocator, limits: *const Resour
     const frame_capacity = records.FrameCapacity{
         .paint_record_count_max = reserved.records.paint_record_count_frame_max,
         .hit_record_count_max = limits.records.hit_record_count_frame_max,
+        .text_hit_count_max = limits.records.text_hit_count_frame_max,
+        .text_line_count_max = limits.records.text_line_count_frame_max,
+        .text_stop_count_max = limits.records.text_stop_count_frame_max,
         .handler_count_max = limits.records.handler_count_frame_max,
         .a11y_node_count_max = limits.a11y.element_count_max,
         .announcements = announcements,
@@ -1113,7 +1123,7 @@ fn initRuntimeStorage(self: *Window, gpa: std.mem.Allocator, options: *const Opt
         try self.editors.initInPlace(gpa, poolCapacity(.editor, &limits.text));
     }
     errdefer if (self.editors_reserved) self.editors.deinit(gpa);
-    self.clipboard_bytes = try gpa.alloc(u8, clipboardBytes(&limits.text));
+    self.clipboard_bytes = try gpa.alloc(u8, clipboardBytes(limits));
     errdefer gpa.free(self.clipboard_bytes);
     self.clipboard = .init(self.clipboard_bytes);
     self.dialog_request_bytes = try gpa.alloc(u8, limits.events.dialog_path_bytes_max);
@@ -1170,11 +1180,16 @@ fn poolCapacity(
     };
 }
 
-fn clipboardBytes(text: *const limits_mod.TextLimits) u32 {
+/// The largest copy: a text field's whole text, or a selectable text, which is at most a
+/// frame's text bytes. Pages a copy never touches stay non-resident.
+fn clipboardBytes(limits: *const ResourceLimits) u32 {
+    const text = &limits.text;
     var bytes = text.input.bytes_max;
     if (text.area.count_max > 0) bytes = @max(bytes, text.area.bytes_max);
     if (text.editor.count_max > 0) bytes = @max(bytes, text.editor.bytes_max);
+    bytes = @max(bytes, limits.build.text_bytes_frame_max);
     assert(bytes > 0);
+    assert(bytes >= limits.build.text_bytes_frame_max);
     return bytes;
 }
 

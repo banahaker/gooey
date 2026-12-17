@@ -11,6 +11,7 @@ const a11y_types = @import("../accessibility/types.zig");
 const layout_mod = @import("../layout/layout.zig");
 const image_mod = @import("../image/mod.zig");
 const images_mod = @import("images.zig");
+const text_selection = @import("text_selection.zig");
 const TextureSlot = @import("texture_slots.zig").TextureSlot;
 
 const assert = std.debug.assert;
@@ -258,6 +259,20 @@ pub fn emit(window: *Window) void {
     assert(layers_open.len == 0);
     assert(window.built().paint_opacity == 1);
     window.focus_reveal = false;
+    endTextSelection(window);
+}
+
+/// Clears a selection whose text this frame did not draw: it unmounted, as a virtual
+/// list's row scrolled out does, or stopped being selectable. Its bytes are gone with it.
+fn endTextSelection(window: *Window) void {
+    const selection = &window.text_selection;
+    if (!selection.active()) return;
+    if (selection.seen) {
+        selection.seen = false;
+    } else {
+        selection.* = .none;
+    }
+    assert(!selection.seen);
 }
 
 fn emitAccessibility(window: *Window) void {
@@ -579,7 +594,9 @@ fn appendRing(frame: *records.Frame, bounds: Rect, corners: records.Corners, col
 
 fn blockEarlierHits(frame: *records.Frame) void {
     assert(frame.modal_hit_start <= frame.hit_count);
+    assert(frame.modal_text_start <= frame.text_hit_count);
     frame.modal_hit_start = frame.hit_count;
+    frame.modal_text_start = frame.text_hit_count;
     assert(frame.hit_count <= frame.hits.len);
 }
 
@@ -979,7 +996,13 @@ fn emitText(window: *Window, node: *const Node, bounds: Rect, place: TextPlace) 
     const content = window.built().text(node.text) orelse return links.focus;
     assert(content.len == data.text.len);
     var plain: PlainRun = undefined;
-    const text = textRuns(window, node, data, &plain, &links);
+    var text = textRuns(window, node, data, &plain, &links);
+    // A drag preview or tooltip takes no pointer, so its texts cannot be selected.
+    if (node.selectable and place.hit.takes_pointer) {
+        text.selectable = true;
+        text.selected = window.text_selection.rangeOf(node.id);
+        recordSelectableText(window, node, content, bounds, place);
+    }
     var whole: [1]WrappedLine = undefined;
     const view = textView(data, bounds, &whole);
     if (data.wrapped_lines == null) {
@@ -996,6 +1019,41 @@ fn emitText(window: *Window, node: *const Node, bounds: Rect, place: TextPlace) 
     }
     assert(links.next_run <= text.runs.len);
     return links.focus;
+}
+
+/// Starts the text hit whose lines and stops this text's lines record, and keeps the
+/// window's selection only while the text still starts with the bytes it selected.
+fn recordSelectableText(
+    window: *Window,
+    node: *const Node,
+    content: []const u8,
+    bounds: Rect,
+    place: TextPlace,
+) void {
+    assert(node.selectable);
+    assert(place.hit.takes_pointer);
+    const frame = window.built();
+    const visible = if (place.clip) |rect| bounds.intersect(rect) else bounds;
+    _ = frame.appendTextHit(.{
+        .id = node.id,
+        .text = node.text,
+        .visible = visible,
+        .parent = place.hit.parent,
+        .fragment = place.hit.fragment,
+        .pitch = place.data.config.lineHeightPx(),
+        .lines_start = frame.text_line_count,
+        .lines_count = 0,
+    });
+    const selection = &window.text_selection;
+    if (selection.id != node.id) return;
+    const end = selection.end();
+    const kept = end <= content.len and
+        text_selection.prefixHash(content, end) == selection.prefix_hash;
+    if (kept) {
+        selection.seen = true;
+    } else {
+        selection.* = .none;
+    }
 }
 
 /// A text's laid-out lines; a text that does not wrap is one whole line in `whole`.
@@ -1332,6 +1390,10 @@ const TextRuns = struct {
     paints: []const window_mod.SpanPaint,
     pitch: f32,
     links: *LinkEmit,
+    /// Lines record their stops in the frame for the pointer to select.
+    selectable: bool = false,
+    /// The window's selection in this text, highlighted behind the glyphs.
+    selected: ?text_selection.Range = null,
 
     /// The link of run `run_index`, a link span of this rich text.
     fn link(self: *const TextRuns, window: *Window, run_index: u32) *window_mod.SpanLink {
@@ -1371,12 +1433,75 @@ fn emitLine(
     assert(line.start_offset <= content.len);
     assert(line.extent.length <= content.len - line.start_offset);
     const run = content[line.start_offset..][0..line.extent.length];
-    _ = emitSegments(window, text, run, text.fontsAt(line.start_offset), .{
+    _ = emitLineSegments(window, text, run, text.fontsAt(line.start_offset), .{
         .x = origin.x,
         .top = origin.y,
         .baseline = text.baseline(window, origin.y),
         .kept = @intCast(run.len),
     });
+}
+
+/// Draws a line's kept segments as `emitSegments` does. A selectable text also records the
+/// line and its stops, and draws the selected part of the line behind its glyphs: the
+/// highlight is appended first and sized from the stops once they are known.
+fn emitLineSegments(
+    window: *Window,
+    text: *const TextRuns,
+    line_text: []const u8,
+    fonts: text_render.LineFonts,
+    origin: SegmentOrigin,
+) f32 {
+    if (!text.selectable) return emitSegments(window, text, line_text, fonts, origin);
+    const frame = window.built();
+    const start = fonts.start;
+    const end = start + origin.kept;
+    assert(end <= text.data.text.len);
+    frame.appendTextLine(.{
+        .start = start,
+        .length = origin.kept,
+        .top = origin.top,
+        .stops_start = frame.text_stop_count,
+        .stops_count = 0,
+    });
+    const highlight_index = frame.paint_count;
+    const selected = lineSelection(text.selected, start, end);
+    if (selected != null) {
+        const box: Rect = .{ .x = origin.x, .y = origin.top, .width = 0, .height = text.pitch };
+        appendRect(frame, box, window.theme.primary.withAlpha(selection_alpha));
+    }
+    const width = emitSegments(window, text, line_text, fonts, origin);
+    frame.appendTextStop(.{ .offset = end, .x = origin.x + width });
+    if (selected) |range| {
+        const stops = frame.textStops(&frame.text_lines[frame.text_line_count - 1]);
+        const left = text_selection.stopX(stops, range.start);
+        var right = text_selection.stopX(stops, range.end);
+        // A selection that runs on past the line shows a sliver for its line break.
+        if (text.selected.?.end > end) right += selection_break_width;
+        assert(frame.paint[highlight_index] == .quad);
+        frame.paint[highlight_index].quad.bounds.x = left;
+        frame.paint[highlight_index].quad.bounds.width = @max(0, right - left);
+    }
+    return width;
+}
+
+/// Text fields draw their selection in the theme's primary color at this alpha.
+const selection_alpha: f32 = 0.3;
+const selection_break_width: f32 = 4;
+
+/// The part of `selected` on the line of bytes `[start, end)`, or null when the line shows
+/// none of it.
+fn lineSelection(selected: ?text_selection.Range, start: u32, end: u32) ?text_selection.Range {
+    assert(start <= end);
+    const range = selected orelse return null;
+    assert(range.start < range.end);
+    if (range.end <= start) return null;
+    if (range.start >= end) return null;
+    const shown: text_selection.Range = .{
+        .start = @max(range.start, start),
+        .end = @min(range.end, end),
+    };
+    assert(shown.start < shown.end);
+    return shown;
 }
 
 const CutPlace = struct { span: LineSpan, y: f32 };
@@ -1412,7 +1537,7 @@ fn emitCutLine(
             .baseline = baseline,
             .kept = @intCast(run.len),
         };
-        _ = emitSegments(window, text, run, fonts, origin);
+        _ = emitLineSegments(window, text, run, fonts, origin);
         return;
     }
     if (widths.kept_max < 0) return;
@@ -1425,7 +1550,7 @@ fn emitCutLine(
             .baseline = baseline,
             .kept = cut.length,
         };
-        const kept_width = emitSegments(window, text, run, fonts, origin);
+        const kept_width = emitLineSegments(window, text, run, fonts, origin);
         assert(@abs(kept_width - cut.width) <= 0.01 * @max(1, cut.width));
     }
     if (marked) {
@@ -1492,6 +1617,7 @@ fn emitSegments(
         const kept = @min(end, origin.kept) - offset;
         const segment: Segment = .{
             .text = line_text[offset..end],
+            .start = fonts.start + offset,
             .kept = kept,
             .font_id = run.font_id,
             .paint = &text.paints[index],
@@ -1516,6 +1642,8 @@ fn emitSegments(
 
 const Segment = struct {
     text: []const u8,
+    /// Byte offset of `text` in the whole text.
+    start: u32,
     kept: u32,
     font_id: u16,
     paint: *const window_mod.SpanPaint,
@@ -1541,7 +1669,12 @@ fn emitSegment(
         const box: Rect = .{ .x = origin.x, .y = origin.top, .width = 0, .height = text.pitch };
         appendRect(frame, box, color);
     }
-    var sink = GlyphSink{ .frame = frame, .color = segment.paint.color };
+    var sink = GlyphSink{
+        .frame = frame,
+        .color = segment.paint.color,
+        .stops = text.selectable,
+        .stop_base = segment.start,
+    };
     const text_system = window.resources.text_system;
     const width = text_render.placeTextPrefix(
         text_system,
@@ -1649,6 +1782,29 @@ fn alignOffset(alignment: TextAlignment, align_width: f32, line_width: f32) f32 
 const GlyphSink = struct {
     frame: *records.Frame,
     color: Color,
+    /// Record a stop at each cluster start, at byte `stop_base` plus the cluster's offset.
+    stops: bool = false,
+    stop_base: u32 = 0,
+
+    pub fn wantsStops(self: *const GlyphSink) bool {
+        return self.stops;
+    }
+
+    /// A stop at a cluster start. A cluster that does not move forward, as in a
+    /// right-to-left run, adds none, so such a run selects as one piece.
+    pub fn stop(self: *GlyphSink, cluster: u32, x: f32) void {
+        assert(self.stops);
+        assert(std.math.isFinite(x));
+        const offset = self.stop_base + cluster;
+        const frame = self.frame;
+        const line = &frame.text_lines[frame.text_line_count - 1];
+        if (line.stops_count > 0) {
+            const last = frame.text_stops[frame.text_stop_count - 1];
+            if (offset <= last.offset) return;
+        }
+        if (offset >= line.start + line.length) return;
+        frame.appendTextStop(.{ .offset = offset, .x = x });
+    }
 
     pub fn glyph(self: *GlyphSink, placed: text_render.PlacedGlyph) void {
         assert(placed.width > 0);

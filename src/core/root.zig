@@ -127,6 +127,7 @@ test {
     _ = retained;
     _ = text_engine;
     _ = @import("text_wrap.zig");
+    _ = @import("text_selection.zig");
     _ = animation;
     _ = lifecycle;
     _ = layers;

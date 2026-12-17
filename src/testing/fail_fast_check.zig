@@ -1007,6 +1007,9 @@ fn corePackRecords(gpa: std.mem.Allocator, pool: enum { draws, clips }) void {
     frame.initInPlace(gpa, &.{
         .paint_record_count_max = 4 * record_count_max,
         .hit_record_count_max = 1,
+        .text_hit_count_max = 0,
+        .text_line_count_max = 0,
+        .text_stop_count_max = 0,
         .handler_count_max = 1,
         .a11y_node_count_max = 1,
         .announcements = .{ .polite_pending_max = 1, .message_bytes_max = 1 },
@@ -1066,6 +1069,9 @@ fn coreCapabilitiesMeshes(gpa: std.mem.Allocator) void {
     frame.initInPlace(gpa, &.{
         .paint_record_count_max = 4,
         .hit_record_count_max = 1,
+        .text_hit_count_max = 0,
+        .text_line_count_max = 0,
+        .text_stop_count_max = 0,
         .handler_count_max = 1,
         .a11y_node_count_max = 1,
         .announcements = .{ .polite_pending_max = 1, .message_bytes_max = 1 },
@@ -1126,6 +1132,9 @@ fn corePackTextures(gpa: std.mem.Allocator, mode: enum { exhaust, capabilities }
     frame.initInPlace(gpa, &.{
         .paint_record_count_max = 8,
         .hit_record_count_max = 1,
+        .text_hit_count_max = 0,
+        .text_line_count_max = 0,
+        .text_stop_count_max = 0,
         .handler_count_max = 1,
         .a11y_node_count_max = 1,
         .announcements = .{ .polite_pending_max = 1, .message_bytes_max = 1 },

@@ -434,6 +434,9 @@ test "pack resolves clips into draws, culls, and classifies shared triangle edge
     try frame.initInPlace(testing.allocator, &.{
         .paint_record_count_max = 32,
         .hit_record_count_max = 1,
+        .text_hit_count_max = 0,
+        .text_line_count_max = 0,
+        .text_stop_count_max = 0,
         .handler_count_max = 1,
         .a11y_node_count_max = 1,
         .announcements = .{ .polite_pending_max = 1, .message_bytes_max = 1 },
@@ -736,6 +739,9 @@ fn testFrameCapacity(paint_record_count_max: u32, mesh_point_count_max: u32) rec
     return .{
         .paint_record_count_max = paint_record_count_max,
         .hit_record_count_max = 1,
+        .text_hit_count_max = 0,
+        .text_line_count_max = 0,
+        .text_stop_count_max = 0,
         .handler_count_max = 1,
         .a11y_node_count_max = 1,
         .announcements = .{ .polite_pending_max = 1, .message_bytes_max = 1 },

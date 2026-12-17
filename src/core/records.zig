@@ -194,6 +194,37 @@ pub const HitRecord = struct {
     actions_len: u32,
 };
 
+/// A selectable text that emit drew in this frame: its bytes, where the pointer may hit it,
+/// and its drawn lines `text_lines[lines_start..][0..lines_count]`, in tree order.
+pub const TextHit = struct {
+    id: ElementId,
+    text: TextRange,
+    /// The text's box cut to its clip: the pointer selects only where the text is seen.
+    visible: Rect,
+    /// The nearest enclosing hit record, as `HitRecord.parent`.
+    parent: u32,
+    fragment: u8,
+    pitch: f32,
+    lines_start: u32,
+    lines_count: u32,
+};
+
+/// One drawn line of a selectable text: bytes `[start, start + length)` of the text, with
+/// its stops `text_stops[stops_start..][0..stops_count]` in byte order.
+pub const TextLine = struct {
+    start: u32,
+    length: u32,
+    top: f32,
+    stops_start: u32,
+    stops_count: u32,
+};
+
+/// A grapheme-cluster boundary drawn at `x`: byte `offset` of its text.
+pub const TextStop = struct {
+    offset: u32,
+    x: f32,
+};
+
 pub const A11yNode = struct {
     id: ElementId,
     role: a11y_types.Role,
@@ -414,6 +445,9 @@ pub const ImeLayout = struct {
 pub const FrameCapacity = struct {
     paint_record_count_max: u32,
     hit_record_count_max: u32,
+    text_hit_count_max: u32,
+    text_line_count_max: u32,
+    text_stop_count_max: u32,
     handler_count_max: u32,
     a11y_node_count_max: u32,
     announcements: Announcements.Capacity,
@@ -428,6 +462,12 @@ pub const Frame = struct {
     paint_count: u32,
     hits: []HitRecord,
     hit_count: u32,
+    text_hits: []TextHit,
+    text_hit_count: u32,
+    text_lines: []TextLine,
+    text_line_count: u32,
+    text_stops: []TextStop,
+    text_stop_count: u32,
     handlers: []Handler,
     action_ids: []u64,
     handler_count: u32,
@@ -448,6 +488,8 @@ pub const Frame = struct {
     ime: ?Ime,
     paint_opacity: f32,
     modal_hit_start: u32,
+    /// The first text hit a modal layer leaves selectable, as `modal_hit_start` for hits.
+    modal_text_start: u32,
     overlay_start: debugger.PaintMark,
     frame_number: u64,
     viewport_width: f32,
@@ -461,6 +503,12 @@ pub const Frame = struct {
         errdefer gpa.free(self.paint);
         self.hits = try gpa.alloc(HitRecord, capacity.hit_record_count_max);
         errdefer gpa.free(self.hits);
+        self.text_hits = try gpa.alloc(TextHit, capacity.text_hit_count_max);
+        errdefer gpa.free(self.text_hits);
+        self.text_lines = try gpa.alloc(TextLine, capacity.text_line_count_max);
+        errdefer gpa.free(self.text_lines);
+        self.text_stops = try gpa.alloc(TextStop, capacity.text_stop_count_max);
+        errdefer gpa.free(self.text_stops);
         self.handlers = try gpa.alloc(Handler, capacity.handler_count_max);
         errdefer gpa.free(self.handlers);
         self.action_ids = try gpa.alloc(u64, capacity.handler_count_max);
@@ -496,6 +544,9 @@ pub const Frame = struct {
         gpa.free(self.a11y);
         gpa.free(self.action_ids);
         gpa.free(self.handlers);
+        gpa.free(self.text_stops);
+        gpa.free(self.text_lines);
+        gpa.free(self.text_hits);
         gpa.free(self.hits);
         gpa.free(self.paint);
         self.* = undefined;
@@ -508,6 +559,9 @@ pub const Frame = struct {
         assert(frame_number >= self.frame_number);
         self.paint_count = 0;
         self.hit_count = 0;
+        self.text_hit_count = 0;
+        self.text_line_count = 0;
+        self.text_stop_count = 0;
         self.handler_count = 0;
         self.a11y_count = 0;
         self.announcements.clear();
@@ -520,6 +574,7 @@ pub const Frame = struct {
         self.triangle_mesh_count = 0;
         self.ime = null;
         self.modal_hit_start = 0;
+        self.modal_text_start = 0;
         self.paint_opacity = 1;
         self.overlay_start = debugger.paint_mark_none;
         self.frame_number = frame_number;
@@ -548,6 +603,79 @@ pub const Frame = struct {
         self.hits[index] = record;
         self.hit_count += 1;
         return index;
+    }
+
+    pub fn appendTextHit(self: *Frame, record: TextHit) u32 {
+        assert(self.text_hit_count <= self.text_hits.len);
+        assert(record.id != .root);
+        assert(record.lines_count == 0);
+        assert(record.lines_start == self.text_line_count);
+        if (self.text_hit_count == self.text_hits.len) {
+            self.textExhausted("text hits", "text_hit_count_frame_max", self.text_hits.len);
+        }
+        const index = self.text_hit_count;
+        self.text_hits[index] = record;
+        self.text_hit_count += 1;
+        return index;
+    }
+
+    /// Adds a line to the last text hit; its stops follow with `appendTextStop`.
+    pub fn appendTextLine(self: *Frame, line: TextLine) void {
+        assert(self.text_hit_count > 0);
+        assert(line.stops_count == 0);
+        assert(line.stops_start == self.text_stop_count);
+        const hit = &self.text_hits[self.text_hit_count - 1];
+        assert(hit.lines_start + hit.lines_count == self.text_line_count);
+        assert(line.start + line.length <= hit.text.len);
+        if (self.text_line_count == self.text_lines.len) {
+            self.textExhausted("text lines", "text_line_count_frame_max", self.text_lines.len);
+        }
+        self.text_lines[self.text_line_count] = line;
+        self.text_line_count += 1;
+        hit.lines_count += 1;
+    }
+
+    /// Adds a stop to the last text line. Stops of a line never go back in bytes.
+    pub fn appendTextStop(self: *Frame, stop: TextStop) void {
+        assert(self.text_line_count > 0);
+        assert(std.math.isFinite(stop.x));
+        const line = &self.text_lines[self.text_line_count - 1];
+        assert(line.stops_start + line.stops_count == self.text_stop_count);
+        assert(stop.offset >= line.start);
+        assert(stop.offset <= line.start + line.length);
+        if (line.stops_count > 0) {
+            assert(self.text_stops[self.text_stop_count - 1].offset <= stop.offset);
+        }
+        if (self.text_stop_count == self.text_stops.len) {
+            self.textExhausted("text stops", "text_stop_count_frame_max", self.text_stops.len);
+        }
+        self.text_stops[self.text_stop_count] = stop;
+        self.text_stop_count += 1;
+        line.stops_count += 1;
+    }
+
+    pub fn textLines(self: *const Frame, hit: *const TextHit) []const TextLine {
+        assert(hit.lines_start + hit.lines_count <= self.text_line_count);
+        return self.text_lines[hit.lines_start..][0..hit.lines_count];
+    }
+
+    pub fn textStops(self: *const Frame, line: *const TextLine) []const TextStop {
+        assert(line.stops_start + line.stops_count <= self.text_stop_count);
+        return self.text_stops[line.stops_start..][0..line.stops_count];
+    }
+
+    fn textExhausted(
+        self: *const Frame,
+        comptime pool: []const u8,
+        comptime field: []const u8,
+        capacity: usize,
+    ) noreturn {
+        std.debug.panic("record frame pool '" ++ pool ++ "' exhausted: capacity {d}, {d} in " ++
+            "use, 1 requested, frame {d}. Raise ResourceLimits.records." ++ field ++ ".", .{
+            capacity,
+            capacity,
+            self.frame_number,
+        });
     }
 
     pub fn appendHandler(self: *Frame, handler: Handler) u32 {
@@ -707,6 +835,9 @@ test "Frame copies text and bounds every pool" {
     try frame.initInPlace(std.testing.allocator, &.{
         .paint_record_count_max = 2,
         .hit_record_count_max = 2,
+        .text_hit_count_max = 1,
+        .text_line_count_max = 1,
+        .text_stop_count_max = 1,
         .handler_count_max = 2,
         .a11y_node_count_max = 2,
         .announcements = .{ .polite_pending_max = 1, .message_bytes_max = 8 },

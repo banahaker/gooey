@@ -336,6 +336,9 @@ pub const Text = struct {
     alignment: enum { left, center, right } = .left,
     line_count_max: ?u8 = null,
     overflow: enum { clip, ellipsis } = .clip,
+    /// The user may select this text with the pointer and copy it with the keymap's Copy.
+    /// See docs/selectable-text.md; capacity is `ResourceLimits.records.text_*`.
+    selectable: bool = false,
 
     pub const Element = struct {
         content: []const u8,

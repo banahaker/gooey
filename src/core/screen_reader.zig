@@ -78,6 +78,9 @@ test "the bridge is polled on the first frame and then once per interval" {
     try frame.initInPlace(std.testing.allocator, &.{
         .paint_record_count_max = 1,
         .hit_record_count_max = 1,
+        .text_hit_count_max = 0,
+        .text_line_count_max = 0,
+        .text_stop_count_max = 0,
         .handler_count_max = 1,
         .a11y_node_count_max = 1,
         .announcements = .{ .polite_pending_max = 1, .message_bytes_max = 1 },
@@ -113,6 +116,9 @@ test "a full nano frame publishes every node and announcement into a nano tree" 
     try frame.initInPlace(gpa, &.{
         .paint_record_count_max = 1,
         .hit_record_count_max = 1,
+        .text_hit_count_max = 0,
+        .text_line_count_max = 0,
+        .text_stop_count_max = 0,
         .handler_count_max = 1,
         .a11y_node_count_max = nano.a11y.element_count_max,
         .announcements = .{

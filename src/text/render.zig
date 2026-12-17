@@ -201,6 +201,7 @@ pub fn placeText(
             .font_size = font_size,
             .family = family,
             .variant = variant,
+            .offset = text.len - rest.len,
         }, sink);
         rest = rest[length..];
     }
@@ -213,6 +214,8 @@ const RunStyle = struct {
     font_size: f32,
     family: FontFamily,
     variant: FontVariant,
+    /// The run's byte offset in the text being placed, for the sink's stops.
+    offset: usize,
 };
 
 fn placeRun(
@@ -243,6 +246,9 @@ fn placeRun(
     const glyph_count = if (whole) shaped.glyphs.len else keptGlyphCount(shaped.glyphs, kept);
     const glyphs = shaped.glyphs[0..glyph_count];
     const width = if (whole) shaped.width * size_scale else advanceSum(glyphs) * size_scale;
+    if (comptime @hasDecl(@TypeOf(sink.*), "stop")) {
+        if (sink.wantsStops()) placeStops(glyphs, style.offset, x, size_scale, sink);
+    }
     if (glyphs.len == 0) return width;
     const batch_sink = GlyphSink(@TypeOf(sink)){ .sink = sink, .scale_factor = scale_factor };
     try placeBatches(text_system, family, variant, font_size, glyphs, .{
@@ -253,6 +259,18 @@ fn placeRun(
     }, &batch_sink);
     std.debug.assert(width >= 0);
     return width;
+}
+
+/// Tells a sink that records stops where each glyph's cluster starts: byte `offset` plus the
+/// cluster, at the pen position the glyph is placed from.
+fn placeStops(glyphs: []const ShapedGlyph, offset: usize, x: f32, size_scale: f32, sink: anytype) void {
+    std.debug.assert(size_scale > 0);
+    std.debug.assert(std.math.isFinite(x));
+    var pen = x;
+    for (glyphs) |glyph| {
+        sink.stop(@intCast(offset + glyph.cluster), pen);
+        pen += glyph.x_advance * size_scale;
+    }
 }
 
 fn keptGlyphCount(glyphs: []const ShapedGlyph, kept: usize) usize {
@@ -439,6 +457,7 @@ pub fn placeTextPrefix(
             .font_size = font_size,
             .family = family,
             .variant = variant,
+            .offset = offset,
         }, sink);
         offset += length;
     }

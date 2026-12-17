@@ -307,6 +307,31 @@ pub const ResourceLimits = struct {
         return null;
     }
 
+    /// A selectable text is an element, and every recorded line ends with a stop.
+    fn checkTextRecordRelationships(self: *const ResourceLimits) ?Violation {
+        const records = &self.records;
+        const element_count = self.build.element_count_frame_max;
+        assert(element_count > 0);
+        if (records.text_hit_count_frame_max > element_count) {
+            return relationship(
+                .records,
+                "text_hit_count_frame_max",
+                records.text_hit_count_frame_max,
+                element_count,
+            );
+        }
+        if (records.text_stop_count_frame_max < records.text_line_count_frame_max) {
+            return .{
+                .budget = .records,
+                .field = "text_stop_count_frame_max",
+                .rule = .below_relationship,
+                .value = records.text_stop_count_frame_max,
+                .bound = records.text_line_count_frame_max,
+            };
+        }
+        return null;
+    }
+
     fn checkCoreRelationships(self: *const ResourceLimits) ?Violation {
         const element_count = self.build.element_count_frame_max;
         const span_count = self.build.span_count_frame_max;
@@ -332,6 +357,7 @@ pub const ResourceLimits = struct {
                 handler_bound,
             );
         }
+        if (self.checkTextRecordRelationships()) |violation| return violation;
         if (self.records.handler_count_frame_max < self.textFieldHandlerCount()) {
             return .{
                 .budget = .records,
@@ -1367,35 +1393,57 @@ pub const BuildLimits = struct {
     };
 };
 
+/// `text_*` bound what emit records for selectable texts (`ui.Text.selectable`): one text
+/// hit per selectable text, one text line per line it draws, and one text stop per grapheme
+/// cluster boundary it draws plus one at each line's end. A frame holds 56, 20, and 8 bytes
+/// for each; see docs/selectable-text.md.
 pub const RecordLimits = struct {
     paint_record_count_frame_max: u32,
     hit_record_count_frame_max: u32,
     handler_count_frame_max: u32,
+    text_hit_count_frame_max: u32,
+    text_line_count_frame_max: u32,
+    text_stop_count_frame_max: u32,
 
     pub const nano: RecordLimits = .{
         .paint_record_count_frame_max = 4_096,
         .hit_record_count_frame_max = 512,
         .handler_count_frame_max = 512,
+        .text_hit_count_frame_max = 32,
+        .text_line_count_frame_max = 128,
+        .text_stop_count_frame_max = 1_024,
     };
     pub const small: RecordLimits = .{
         .paint_record_count_frame_max = 8_192,
         .hit_record_count_frame_max = 2_048,
         .handler_count_frame_max = 2_048,
+        .text_hit_count_frame_max = 128,
+        .text_line_count_frame_max = 512,
+        .text_stop_count_frame_max = 4_096,
     };
     pub const standard: RecordLimits = .{
         .paint_record_count_frame_max = 28_672,
         .hit_record_count_frame_max = 4_096,
         .handler_count_frame_max = 4_096,
+        .text_hit_count_frame_max = 512,
+        .text_line_count_frame_max = 2_048,
+        .text_stop_count_frame_max = 16_384,
     };
     pub const large: RecordLimits = .{
         .paint_record_count_frame_max = 65_536,
         .hit_record_count_frame_max = 16_383,
         .handler_count_frame_max = 16_384,
+        .text_hit_count_frame_max = 2_048,
+        .text_line_count_frame_max = 8_192,
+        .text_stop_count_frame_max = 65_536,
     };
     pub const ceiling: RecordLimits = .{
         .paint_record_count_frame_max = 262_144,
         .hit_record_count_frame_max = element_count_frame_ceiling,
         .handler_count_frame_max = element_count_frame_ceiling * handler_count_element_max,
+        .text_hit_count_frame_max = 16_384,
+        .text_line_count_frame_max = 65_536,
+        .text_stop_count_frame_max = 524_288,
     };
 };
 
