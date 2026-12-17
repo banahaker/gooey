@@ -29,56 +29,100 @@ pub const Mode = enum(u8) { char, word, line };
 
 pub const Range = struct { start: u32, end: u32 };
 
-pub const TextSelection = struct {
-    /// The selected text, or `.root` when nothing is selected.
+/// One end of a selection: byte `offset`, on a cluster boundary, of the text `id`.
+pub const End = struct {
     id: ElementId,
-    anchor: u32,
-    head: u32,
+    offset: u32,
+
+    pub const none: End = .{ .id = .root, .offset = 0 };
+};
+
+/// A selection runs from `anchor`, where the press landed, to `head`, where the pointer is,
+/// over every selectable text between them in tree order within one fragment (the window's
+/// content or one layer), as a browser's selection runs over a document.
+pub const TextSelection = struct {
+    anchor: End,
+    head: End,
     mode: Mode,
-    /// The word or paragraph the gesture pressed, kept whole while a drag extends it.
+    /// The word or paragraph the gesture pressed in the anchor's text, kept whole while a
+    /// drag extends the selection.
     origin: Range,
-    /// Hash of the text's bytes `[0, end())` when the selection was last set. A frame whose
-    /// text no longer starts with them clears it, so appending to a text keeps it.
-    prefix_hash: u64,
+    /// The fragment both ends are in.
+    fragment: u8,
+    /// Hashes of each end's text bytes before its offset when the selection was last set. A
+    /// frame whose text no longer starts with them clears it, so appending keeps it.
+    anchor_hash: u64,
+    head_hash: u64,
     /// A press holds the pointer and drags extend the selection until release.
     dragging: bool,
     /// The drag left the press's click slop, so the press no longer clicks.
     moved: bool,
     press: Point,
-    /// Set while emit builds a frame that still shows the selected text.
-    seen: bool,
+    /// Emit's walk over one frame: which ends it drew, and whether it is between them.
+    anchor_seen: bool,
+    head_seen: bool,
+    emit_open: bool,
 
     pub const none: TextSelection = .{
-        .id = .root,
-        .anchor = 0,
-        .head = 0,
+        .anchor = .none,
+        .head = .none,
         .mode = .char,
         .origin = .{ .start = 0, .end = 0 },
-        .prefix_hash = 0,
+        .fragment = 0,
+        .anchor_hash = 0,
+        .head_hash = 0,
         .dragging = false,
         .moved = false,
         .press = .{ .x = 0, .y = 0 },
-        .seen = false,
+        .anchor_seen = false,
+        .head_seen = false,
+        .emit_open = false,
     };
 
     pub fn active(self: *const TextSelection) bool {
-        if (self.id == .root) assert(self.anchor == 0 and self.head == 0);
-        return self.id != .root;
+        if (self.anchor.id == .root) assert(self.head.id == .root);
+        return self.anchor.id != .root;
     }
 
-    pub fn start(self: *const TextSelection) u32 {
-        return @min(self.anchor, self.head);
+    pub fn collapsed(self: *const TextSelection) bool {
+        assert(self.active());
+        return self.anchor.id == self.head.id and self.anchor.offset == self.head.offset;
     }
 
-    pub fn end(self: *const TextSelection) u32 {
-        return @max(self.anchor, self.head);
+    /// Emit calls this once per selectable text, in tree order: the bytes of a text of
+    /// `len` bytes that the selection covers, if any. A text with one end covers from or to
+    /// that end, by whether the walk is already between the ends.
+    pub fn emitRange(self: *TextSelection, id: ElementId, len: u32) ?Range {
+        if (!self.active()) return null;
+        const is_anchor = id == self.anchor.id;
+        const is_head = id == self.head.id;
+        if (is_anchor and is_head) {
+            const first = @min(self.anchor.offset, self.head.offset);
+            const last = @max(self.anchor.offset, self.head.offset);
+            return if (first < last) .{ .start = first, .end = @min(last, len) } else null;
+        }
+        if (is_anchor or is_head) {
+            const offset = @min(if (is_anchor) self.anchor.offset else self.head.offset, len);
+            self.emit_open = !self.emit_open;
+            const range: Range = if (self.emit_open)
+                .{ .start = offset, .end = len }
+            else
+                .{ .start = 0, .end = offset };
+            return if (range.start < range.end) range else null;
+        }
+        if (self.emit_open and len > 0) return .{ .start = 0, .end = len };
+        return null;
     }
+};
 
-    /// The selected byte range of text `id`, or null when it holds no selection.
-    pub fn rangeOf(self: *const TextSelection, id: ElementId) ?Range {
-        if (!self.active() or self.id != id) return null;
-        if (self.anchor == self.head) return null;
-        return .{ .start = self.start(), .end = self.end() };
+/// Where an end sits in a frame: its text's index among the text hits, then its offset.
+pub const Position = struct {
+    index: u32,
+    offset: u32,
+
+    pub fn before(self: Position, other: Position) bool {
+        if (self.index != other.index) return self.index < other.index;
+        return self.offset < other.offset;
     }
 };
 
@@ -203,21 +247,80 @@ fn isWordSpace(byte: u8) bool {
     return byte == ' ' or byte == '\t' or byte == '\r';
 }
 
-/// Extends from the pressed range to the range under the pointer, keeping the pressed word
-/// or paragraph whole, as a text field's drag does.
-pub fn extend(selection: *TextSelection, hit: Range) void {
+/// Extends from the pressed range in the anchor's text, at index `anchor_index`, to the
+/// range `hit` in the text at `hit_index`, keeping the pressed word or paragraph whole, as a
+/// text field's drag does.
+pub fn extend(
+    selection: *TextSelection,
+    frame: *const Frame,
+    anchor_index: u32,
+    hit_index: u32,
+    hit: Range,
+) void {
     assert(selection.active());
     assert(hit.start <= hit.end);
+    assert(anchor_index < frame.text_hit_count);
+    assert(hit_index < frame.text_hit_count);
     const origin = selection.origin;
     assert(origin.start <= origin.end);
-    if (hit.start < origin.start) {
-        selection.anchor = origin.end;
-        selection.head = hit.start;
+    const anchor_id = frame.text_hits[anchor_index].id;
+    const hit_id = frame.text_hits[hit_index].id;
+    assert(anchor_id == selection.anchor.id);
+    const origin_start: Position = .{ .index = anchor_index, .offset = origin.start };
+    const origin_end: Position = .{ .index = anchor_index, .offset = origin.end };
+    const hit_start: Position = .{ .index = hit_index, .offset = hit.start };
+    const hit_end: Position = .{ .index = hit_index, .offset = hit.end };
+    if (hit_start.before(origin_start)) {
+        selection.anchor = .{ .id = anchor_id, .offset = origin.end };
+        selection.head = .{ .id = hit_id, .offset = hit.start };
     } else {
-        selection.anchor = origin.start;
-        selection.head = @max(hit.end, origin.end);
+        selection.anchor = .{ .id = anchor_id, .offset = origin.start };
+        selection.head = if (origin_end.before(hit_end))
+            .{ .id = hit_id, .offset = hit.end }
+        else
+            .{ .id = anchor_id, .offset = origin.end };
     }
-    assert(selection.anchor <= @max(origin.end, hit.end));
+    assert(selection.anchor.id == anchor_id);
+}
+
+/// The selectable text in `fragment` nearest `point`: one whose visible box holds it, or
+/// else the one nearest by y, then by x. Texts with no drawn line are skipped.
+pub fn textNear(frame: *const Frame, point: Point, fragment: u8) ?u32 {
+    var best: ?u32 = null;
+    var best_dy: f32 = std.math.inf(f32);
+    var best_dx: f32 = std.math.inf(f32);
+    var index = frame.modal_text_start;
+    while (index < frame.text_hit_count) : (index += 1) {
+        const hit = &frame.text_hits[index];
+        if (hit.fragment != fragment or hit.lines_count == 0) continue;
+        const box = hit.visible;
+        const dy = gap(point.y, box.y, box.y + box.height);
+        const dx = gap(point.x, box.x, box.x + box.width);
+        if (dy < best_dy or (dy == best_dy and dx < best_dx)) {
+            best = index;
+            best_dy = dy;
+            best_dx = dx;
+        }
+    }
+    if (best) |found| assert(frame.text_hits[found].fragment == fragment);
+    return best;
+}
+
+fn gap(value: f32, low: f32, high: f32) f32 {
+    assert(low <= high);
+    if (value < low) return low - value;
+    if (value > high) return value - high;
+    return 0;
+}
+
+/// What goes between two selected texts when they are copied: a newline when the second
+/// starts below the first, else a space unless either side already has whitespace there.
+pub fn separator(before: *const TextHit, before_text: []const u8, after: *const TextHit, after_text: []const u8) []const u8 {
+    const before_bottom = before.bounds.y + before.bounds.height;
+    if (after.bounds.y >= before_bottom - 0.5) return "\n";
+    if (before_text.len > 0 and std.ascii.isWhitespace(before_text[before_text.len - 1])) return "";
+    if (after_text.len > 0 and std.ascii.isWhitespace(after_text[0])) return "";
+    return " ";
 }
 
 /// The x of byte `offset` on a drawn line: its stop, or the last stop before it.
@@ -259,10 +362,13 @@ const TestFrame = struct {
     fn addText(self: *TestFrame, id: ElementId, text: []const u8, breaks: []const u32) !u32 {
         const frame = &self.frame;
         const range = frame.copyText(text);
+        const top: f32 = @floatFromInt(frame.text_hit_count * 100);
+        const box: records.Rect = .{ .x = 0, .y = top, .width = 200, .height = 100 };
         const index = frame.appendTextHit(.{
             .id = id,
             .text = range,
-            .visible = .{ .x = 0, .y = 0, .width = 200, .height = 100 },
+            .bounds = box,
+            .visible = box,
             .parent = index_none,
             .fragment = 0,
             .pitch = 20,
@@ -278,7 +384,7 @@ const TestFrame = struct {
             frame.appendTextLine(.{
                 .start = line_start,
                 .length = line_end - line_start,
-                .top = @as(f32, @floatFromInt(line_index)) * 20,
+                .top = top + @as(f32, @floatFromInt(line_index)) * 20,
                 .stops_start = frame.text_stop_count,
                 .stops_count = 0,
             });
@@ -353,18 +459,50 @@ test "words and paragraphs select within newlines and drags keep the pressed ran
         .caret = 4,
         .char_at = 4,
     }));
+}
 
+test "a selection extends across texts in tree order and emit walks it in that order" {
+    // Goal: ends compare by text index, then offset, and the pressed word stays whole.
+    // Method: two texts; extend forward into the second, back before the word, and inside
+    // it; then walk three texts as emit does with the ends reversed.
+    var t: TestFrame = undefined;
+    try t.init();
+    defer t.frame.deinit(testing.allocator);
+    const first = try t.addText(@fromBackingInt(@intCast(1)), "one two", &.{});
+    const second = try t.addText(@fromBackingInt(@intCast(2)), "three four", &.{});
     var selection = TextSelection.none;
-    selection.id = @fromBackingInt(@intCast(3));
-    selection.origin = .{ .start = 5, .end = 8 };
-    extend(&selection, .{ .start = 9, .end = 14 });
-    try testing.expectEqual(Range{ .start = 5, .end = 14 }, selection.rangeOf(@fromBackingInt(@intCast(3))).?);
-    extend(&selection, .{ .start = 0, .end = 3 });
-    try testing.expectEqual(@as(u32, 8), selection.anchor);
-    try testing.expectEqual(@as(u32, 0), selection.head);
-    extend(&selection, .{ .start = 6, .end = 6 });
-    try testing.expectEqual(Range{ .start = 5, .end = 8 }, selection.rangeOf(@fromBackingInt(@intCast(3))).?);
-    try testing.expectEqual(@as(?Range, null), selection.rangeOf(@fromBackingInt(@intCast(4))));
+    selection.anchor = .{ .id = @fromBackingInt(@intCast(1)), .offset = 4 };
+    selection.head = selection.anchor;
+    selection.origin = .{ .start = 4, .end = 7 };
+    extend(&selection, &t.frame, first, second, .{ .start = 6, .end = 10 });
+    try testing.expectEqual(End{ .id = @fromBackingInt(@intCast(1)), .offset = 4 }, selection.anchor);
+    try testing.expectEqual(End{ .id = @fromBackingInt(@intCast(2)), .offset = 10 }, selection.head);
+    extend(&selection, &t.frame, first, first, .{ .start = 0, .end = 3 });
+    try testing.expectEqual(End{ .id = @fromBackingInt(@intCast(1)), .offset = 7 }, selection.anchor);
+    try testing.expectEqual(End{ .id = @fromBackingInt(@intCast(1)), .offset = 0 }, selection.head);
+    extend(&selection, &t.frame, first, first, .{ .start = 5, .end = 5 });
+    try testing.expectEqual(End{ .id = @fromBackingInt(@intCast(1)), .offset = 4 }, selection.anchor);
+    try testing.expectEqual(End{ .id = @fromBackingInt(@intCast(1)), .offset = 7 }, selection.head);
+    try testing.expect(!selection.collapsed());
+
+    selection.anchor = .{ .id = @fromBackingInt(@intCast(2)), .offset = 6 };
+    selection.head = .{ .id = @fromBackingInt(@intCast(1)), .offset = 4 };
+    try testing.expectEqual(Range{ .start = 4, .end = 7 }, selection.emitRange(@fromBackingInt(@intCast(1)), 7).?);
+    try testing.expectEqual(Range{ .start = 0, .end = 5 }, selection.emitRange(@fromBackingInt(@intCast(3)), 5).?);
+    try testing.expectEqual(Range{ .start = 0, .end = 6 }, selection.emitRange(@fromBackingInt(@intCast(2)), 10).?);
+    try testing.expectEqual(@as(?Range, null), selection.emitRange(@fromBackingInt(@intCast(4)), 5));
+    try testing.expect(!selection.emit_open);
+
+    const above = t.frame.text_hits[first];
+    const below = t.frame.text_hits[second];
+    try testing.expectEqualStrings("\n", separator(&above, "one", &below, "two"));
+    var beside = below;
+    beside.bounds.y = above.bounds.y;
+    try testing.expectEqualStrings(" ", separator(&above, "one", &beside, "two"));
+    try testing.expectEqualStrings("", separator(&above, "one ", &beside, "two"));
+    try testing.expectEqual(@as(?u32, second), textNear(&t.frame, .{ .x = 500, .y = 150 }, 0));
+    try testing.expectEqual(@as(?u32, first), textNear(&t.frame, .{ .x = 5, .y = -40 }, 0));
+    try testing.expectEqual(@as(?u32, null), textNear(&t.frame, .{ .x = 5, .y = 5 }, 1));
 }
 
 test "a frame holds exactly its text record budgets" {

@@ -795,8 +795,8 @@ fn press(window: *Window, event: *const input.InputEvent, point: Point) void {
 }
 
 /// A left press on a selectable text starts a selection there, in characters, words, or
-/// paragraphs by click count, or extends the text's selection with Shift. A press anywhere
-/// else clears it. A box whose `on_pointer_drag` or `draggable` owns the gesture keeps it.
+/// paragraphs by click count, or extends the selection with Shift. A press anywhere else
+/// clears it. A box whose `on_pointer_drag` or `draggable` owns the gesture keeps it.
 fn pressText(
     window: *Window,
     event: *const input.InputEvent,
@@ -815,27 +815,50 @@ fn pressText(
         null;
     const index = found orelse return clearTextSelection(window);
     const hit = &frame.text_hits[index];
-    const text = frame.text(hit.text).?;
-    const at = text_selection.pointIn(frame, hit, .{ .x = point.x, .y = point.y });
     const mode = selectionModeOf(mouse.click_count);
-    const range = text_selection.rangeAt(text, mode, at);
-    if (mouse.modifiers.shift and selection.active() and selection.id == hit.id) {
-        selection.origin = .{ .start = selection.anchor, .end = selection.anchor };
-        text_selection.extend(selection, range);
+    const range = text_selection.rangeAt(frame.text(hit.text).?, mode, textPointAt(frame, index, point));
+    const anchor_index = if (selection.active() and selection.fragment == hit.fragment)
+        text_selection.findText(frame, selection.anchor.id)
+    else
+        null;
+    if (mouse.modifiers.shift and anchor_index != null) {
+        selection.origin = .{ .start = selection.anchor.offset, .end = selection.anchor.offset };
+        text_selection.extend(selection, frame, anchor_index.?, index, range);
     } else {
         selection.* = .none;
-        selection.id = hit.id;
-        selection.anchor = range.start;
-        selection.head = range.end;
+        selection.anchor = .{ .id = hit.id, .offset = range.start };
+        selection.head = .{ .id = hit.id, .offset = range.end };
         selection.origin = range;
+        selection.fragment = hit.fragment;
     }
     selection.mode = mode;
-    selection.prefix_hash = text_selection.prefixHash(text, selection.end());
     selection.dragging = true;
     selection.moved = false;
     selection.press = .{ .x = point.x, .y = point.y };
+    hashSelectionEnds(window);
     window.render_requested = true;
-    assert(selection.end() <= text.len);
+}
+
+fn textPointAt(frame: *const records.Frame, index: u32, point: Point) text_selection.TextPoint {
+    assert(index < frame.text_hit_count);
+    const hit = &frame.text_hits[index];
+    const at = text_selection.pointIn(frame, hit, .{ .x = point.x, .y = point.y });
+    assert(at.caret <= hit.text.len);
+    assert(at.char_at <= hit.text.len);
+    return at;
+}
+
+/// Records the bytes before each end, which later frames must still start with.
+fn hashSelectionEnds(window: *Window) void {
+    const selection = &window.text_selection;
+    assert(selection.active());
+    const frame = window.rendered();
+    const anchor = text_selection.findText(frame, selection.anchor.id).?;
+    const head = text_selection.findText(frame, selection.head.id).?;
+    const anchor_text = frame.text(frame.text_hits[anchor].text).?;
+    const head_text = frame.text(frame.text_hits[head].text).?;
+    selection.anchor_hash = text_selection.prefixHash(anchor_text, selection.anchor.offset);
+    selection.head_hash = text_selection.prefixHash(head_text, selection.head.offset);
 }
 
 fn selectionModeOf(click_count: u32) text_selection.Mode {
@@ -850,8 +873,9 @@ fn clearTextSelection(window: *Window) void {
     window.render_requested = true;
 }
 
-/// Extends the held selection to the point once the pointer leaves the press's click slop.
-/// Leaving it ends the press, so a selectable text inside a clickable box does not click.
+/// Extends the held selection to the selectable text nearest the point, in the anchor's
+/// fragment, once the pointer leaves the press's click slop. Leaving it ends the press, so
+/// a selectable text inside a clickable box does not click.
 fn dragText(window: *Window, point: Point, slop: f32) void {
     const selection = &window.text_selection;
     assert(selection.dragging);
@@ -864,21 +888,19 @@ fn dragText(window: *Window, point: Point, slop: f32) void {
         setPressLength(window, 0);
     }
     const frame = window.rendered();
-    const index = text_selection.findText(frame, selection.id) orelse {
+    const anchor_index = text_selection.findText(frame, selection.anchor.id) orelse {
         selection.dragging = false;
         return;
     };
-    const hit = &frame.text_hits[index];
-    if (hit.lines_count == 0) return;
-    const text = frame.text(hit.text).?;
-    const at = text_selection.pointIn(frame, hit, .{ .x = point.x, .y = point.y });
-    const anchor = selection.anchor;
-    const head = selection.head;
-    text_selection.extend(selection, text_selection.rangeAt(text, selection.mode, at));
-    if (selection.anchor == anchor and selection.head == head) return;
-    selection.prefix_hash = text_selection.prefixHash(text, selection.end());
+    const near: text_selection.Point = .{ .x = point.x, .y = point.y };
+    const index = text_selection.textNear(frame, near, selection.fragment) orelse return;
+    const text = frame.text(frame.text_hits[index].text).?;
+    const range = text_selection.rangeAt(text, selection.mode, textPointAt(frame, index, point));
+    const before = selection.head;
+    text_selection.extend(selection, frame, anchor_index, index, range);
+    if (std.meta.eql(before, selection.head)) return;
+    hashSelectionEnds(window);
     window.render_requested = true;
-    assert(selection.end() <= text.len);
 }
 
 fn setPressLength(window: *Window, len: u32) void {
@@ -1580,33 +1602,75 @@ fn selectionClaims(window: *const Window, action: u64) bool {
     assert(action != 0);
     const selection = &window.text_selection;
     if (!selection.active()) return false;
-    if (action == actions.copy) return selection.anchor != selection.head;
+    if (action == actions.copy) return !selection.collapsed();
     return action == actions.select_all;
 }
 
 fn applySelectionAction(window: *Window, action: u64) void {
     assert(selectionClaims(window, action));
-    const selection = &window.text_selection;
     const frame = window.rendered();
-    const index = text_selection.findText(frame, selection.id) orelse
-        return clearTextSelection(window);
-    const text = frame.text(frame.text_hits[index].text).?;
-    assert(selection.end() <= text.len);
-    if (action == actions.copy) {
-        // The clipboard holds a frame's text bytes, so a copy is never cut.
-        assert(selection.end() - selection.start() <= window.clipboard.buffer.len);
-        window.clipboard.write(text[selection.start()..selection.end()]);
-        return;
-    }
+    const selection = &window.text_selection;
+    const anchor = text_selection.findText(frame, selection.anchor.id);
+    const head = text_selection.findText(frame, selection.head.id);
+    if (anchor == null or head == null) return clearTextSelection(window);
+    if (action == actions.copy) return copySelection(window, anchor.?, head.?);
     assert(action == actions.select_all);
-    const whole: u32 = @intCast(text.len);
-    selection.anchor = 0;
-    selection.head = whole;
-    selection.origin = .{ .start = 0, .end = whole };
+    const first = edgeText(frame, selection.fragment, .first).?;
+    const last = edgeText(frame, selection.fragment, .last).?;
+    const last_text = frame.text(frame.text_hits[last].text).?;
+    selection.anchor = .{ .id = frame.text_hits[first].id, .offset = 0 };
+    selection.head = .{ .id = frame.text_hits[last].id, .offset = @intCast(last_text.len) };
+    selection.origin = .{ .start = 0, .end = 0 };
     selection.mode = .char;
     selection.dragging = false;
-    selection.prefix_hash = text_selection.prefixHash(text, whole);
+    hashSelectionEnds(window);
     window.render_requested = true;
+}
+
+/// The first or last selectable text of a fragment, in tree order.
+fn edgeText(frame: *const records.Frame, fragment: u8, edge: enum { first, last }) ?u32 {
+    var found: ?u32 = null;
+    var index = frame.modal_text_start;
+    while (index < frame.text_hit_count) : (index += 1) {
+        if (frame.text_hits[index].fragment != fragment) continue;
+        found = index;
+        if (edge == .first) break;
+    }
+    if (found) |value| assert(frame.text_hits[value].fragment == fragment);
+    return found;
+}
+
+/// Writes the selected bytes of every text from the first end to the last, in tree order,
+/// joined as `text_selection.separator` says. The clipboard holds a frame's text bytes plus
+/// one separator per text, so a copy is never cut.
+fn copySelection(window: *Window, anchor: u32, head: u32) void {
+    const frame = window.rendered();
+    const selection = &window.text_selection;
+    const anchor_at: text_selection.Position = .{ .index = anchor, .offset = selection.anchor.offset };
+    const head_at: text_selection.Position = .{ .index = head, .offset = selection.head.offset };
+    const first = if (head_at.before(anchor_at)) head_at else anchor_at;
+    const last = if (head_at.before(anchor_at)) anchor_at else head_at;
+    const clipboard = &window.clipboard;
+    clipboard.writeBegin();
+    var previous: ?u32 = null;
+    var index = first.index;
+    while (index <= last.index) : (index += 1) {
+        const hit = &frame.text_hits[index];
+        if (hit.fragment != selection.fragment) continue;
+        const text = frame.text(hit.text).?;
+        const from = if (index == first.index) first.offset else 0;
+        const to = if (index == last.index) last.offset else @as(u32, @intCast(text.len));
+        assert(from <= to);
+        assert(to <= text.len);
+        if (previous) |before| {
+            const before_hit = &frame.text_hits[before];
+            const before_text = frame.text(before_hit.text).?;
+            clipboard.writeAppend(text_selection.separator(before_hit, before_text, hit, text));
+        }
+        clipboard.writeAppend(text[from..to]);
+        previous = index;
+    }
+    assert(previous != null);
 }
 
 fn clearsSelection(key: *const input.KeyEvent) bool {

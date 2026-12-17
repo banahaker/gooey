@@ -199,7 +199,9 @@ pub const HitRecord = struct {
 pub const TextHit = struct {
     id: ElementId,
     text: TextRange,
-    /// The text's box cut to its clip: the pointer selects only where the text is seen.
+    /// The text's laid-out box, which places it for a copy's separators.
+    bounds: Rect,
+    /// The box cut to its clip: the pointer selects only where the text is seen.
     visible: Rect,
     /// The nearest enclosing hit record, as `HitRecord.parent`.
     parent: u32,

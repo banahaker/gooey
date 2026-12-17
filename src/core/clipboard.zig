@@ -27,6 +27,20 @@ pub const Clipboard = struct {
         self.pending_len = @intCast(kept);
     }
 
+    /// Starts a write assembled from parts with `writeAppend`, which must fit the buffer.
+    pub fn writeBegin(self: *Clipboard) void {
+        assert(self.buffer.len > 0);
+        self.pending_len = 0;
+    }
+
+    pub fn writeAppend(self: *Clipboard, part: []const u8) void {
+        const len = self.pending_len.?;
+        assert(len <= self.buffer.len);
+        assert(part.len <= self.buffer.len - len);
+        @memcpy(self.buffer[len..][0..part.len], part);
+        self.pending_len = len + @as(u32, @intCast(part.len));
+    }
+
     pub fn read(self: *Clipboard) []const u8 {
         if (self.pending_len) |len| return self.buffer[0..len];
         const service = self.service orelse return "";

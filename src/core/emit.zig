@@ -262,17 +262,22 @@ pub fn emit(window: *Window) void {
     endTextSelection(window);
 }
 
-/// Clears a selection whose text this frame did not draw: it unmounted, as a virtual
-/// list's row scrolled out does, or stopped being selectable. Its bytes are gone with it.
+/// Clears a selection with an end this frame did not draw or no longer holds: its text
+/// unmounted, as a virtual list's row scrolled out does, stopped being selectable, or
+/// changed before the end. This frame may have drawn part of it, so another one follows.
 fn endTextSelection(window: *Window) void {
     const selection = &window.text_selection;
     if (!selection.active()) return;
-    if (selection.seen) {
-        selection.seen = false;
+    if (selection.anchor_seen and selection.head_seen) {
+        selection.anchor_seen = false;
+        selection.head_seen = false;
+        selection.emit_open = false;
     } else {
         selection.* = .none;
+        window.render_requested = true;
     }
-    assert(!selection.seen);
+    assert(!selection.anchor_seen);
+    assert(!selection.emit_open);
 }
 
 fn emitAccessibility(window: *Window) void {
@@ -361,6 +366,7 @@ fn emitFragment(window: *Window, layers_open: *LayerQueue, root: *const LayerRoo
     var hit_scope: [window_mod.box_depth_ceiling + 1]u32 = undefined;
     var clips = Clips{ .entries = undefined, .len = 0, .base = root.clip };
     if (root.clip) |rect| window.built().appendPaint(.{ .clip_push = rect });
+    window.text_selection.emit_open = false;
     var takes_pointer = true;
     if (root.fragment != layers.content_fragment) {
         const kind = nodes[root.node_index].layer.?.kind;
@@ -1000,7 +1006,10 @@ fn emitText(window: *Window, node: *const Node, bounds: Rect, place: TextPlace) 
     // A drag preview or tooltip takes no pointer, so its texts cannot be selected.
     if (node.selectable and place.hit.takes_pointer) {
         text.selectable = true;
-        text.selected = window.text_selection.rangeOf(node.id);
+        const selection = &window.text_selection;
+        if (selection.active() and selection.fragment == place.hit.fragment) {
+            text.selected = selection.emitRange(node.id, @intCast(content.len));
+        }
         recordSelectableText(window, node, content, bounds, place);
     }
     var whole: [1]WrappedLine = undefined;
@@ -1037,6 +1046,7 @@ fn recordSelectableText(
     _ = frame.appendTextHit(.{
         .id = node.id,
         .text = node.text,
+        .bounds = bounds,
         .visible = visible,
         .parent = place.hit.parent,
         .fragment = place.hit.fragment,
@@ -1045,15 +1055,20 @@ fn recordSelectableText(
         .lines_count = 0,
     });
     const selection = &window.text_selection;
-    if (selection.id != node.id) return;
-    const end = selection.end();
-    const kept = end <= content.len and
-        text_selection.prefixHash(content, end) == selection.prefix_hash;
-    if (kept) {
-        selection.seen = true;
-    } else {
-        selection.* = .none;
+    if (!selection.active()) return;
+    // An end whose text no longer starts with the bytes before it would select other bytes.
+    if (node.id == selection.anchor.id) {
+        selection.anchor_seen = endKept(content, selection.anchor, selection.anchor_hash);
     }
+    if (node.id == selection.head.id) {
+        selection.head_seen = endKept(content, selection.head, selection.head_hash);
+    }
+}
+
+fn endKept(content: []const u8, end: text_selection.End, hash: u64) bool {
+    assert(end.id != .root);
+    if (end.offset > content.len) return false;
+    return text_selection.prefixHash(content, end.offset) == hash;
 }
 
 /// A text's laid-out lines; a text that does not wrap is one whole line in `whole`.

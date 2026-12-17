@@ -1180,16 +1180,19 @@ fn poolCapacity(
     };
 }
 
-/// The largest copy: a text field's whole text, or a selectable text, which is at most a
-/// frame's text bytes. Pages a copy never touches stay non-resident.
+/// The largest copy: a text field's whole text, or a text selection, which is at most a
+/// frame's text bytes and one separator per selectable text. Pages a copy never touches
+/// stay non-resident.
 fn clipboardBytes(limits: *const ResourceLimits) u32 {
     const text = &limits.text;
     var bytes = text.input.bytes_max;
     if (text.area.count_max > 0) bytes = @max(bytes, text.area.bytes_max);
     if (text.editor.count_max > 0) bytes = @max(bytes, text.editor.bytes_max);
-    bytes = @max(bytes, limits.build.text_bytes_frame_max);
+    const selection_bytes = limits.build.text_bytes_frame_max +
+        limits.records.text_hit_count_frame_max;
+    bytes = @max(bytes, selection_bytes);
     assert(bytes > 0);
-    assert(bytes >= limits.build.text_bytes_frame_max);
+    assert(bytes >= selection_bytes);
     return bytes;
 }
 

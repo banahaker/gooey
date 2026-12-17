@@ -9634,7 +9634,10 @@ fn selectKey(app: anytype, now: *u64, key: gooey.input.KeyCode, command: bool) v
 fn selectedRange(app: *const TextSelectApp) ?[2]u32 {
     const selection = &app.window.text_selection;
     if (!selection.active()) return null;
-    return .{ selection.start(), selection.end() };
+    assert(selection.anchor.id == selection.head.id);
+    const anchor = selection.anchor.offset;
+    const head = selection.head.offset;
+    return .{ @min(anchor, head), @max(anchor, head) };
 }
 
 /// A synthetic 16-point glyph's advance: a quarter em for a space and for i, j, and l, 0.8
@@ -9742,10 +9745,34 @@ test "a selectable text selects by drag, word, paragraph, Shift, and Select All,
     pushPointer(app, .up, last.x, last.y, 1, false);
     selectKey(app, &now, .c, true);
     try testing.expectEqualStrings("delta", clipboard.written());
+    // Select All takes every selectable text of the fragment, and Copy joins them.
     selectKey(app, &now, .a, true);
-    try testing.expectEqual([2]u32{ 0, 10 }, selectedRange(app).?);
+    const selection = &app.window.text_selection;
+    try testing.expectEqual(@as(u32, 0), selection.anchor.offset);
+    try testing.expectEqual(@as(u32, 10), selection.head.offset);
+    try testing.expect(selection.anchor.id != selection.head.id);
     selectKey(app, &now, .c, true);
-    try testing.expectEqualStrings("last words", clipboard.written());
+    try testing.expectEqualStrings(
+        "alpha beta gamma delta\nclick me\nlast words",
+        clipboard.written(),
+    );
+
+    // A drag runs from one text into a later one in tree order, skipping the text that is
+    // not selectable between them, and draws a highlight on each selected line.
+    const delta_start = textPoint(app, content, 17);
+    const button = textPoint(app, "click me", 5);
+    pushPointer(app, .down, delta_start.x + 1, delta_start.y, 1, false);
+    pushPointer(app, .drag, button.x + 1, button.y, 0, false);
+    pushPointer(app, .up, button.x + 1, button.y, 1, false);
+    selectKey(app, &now, .c, true);
+    try testing.expectEqualStrings("delta\nclick", clipboard.written());
+    const highlight = app.window.theme.primary.withAlpha(0.3);
+    var highlights: u32 = 0;
+    const frame = app.window.rendered();
+    for (frame.paint[0..frame.paint_count]) |record| {
+        if (record == .quad and std.meta.eql(record.quad.fill, highlight)) highlights += 1;
+    }
+    try testing.expectEqual(@as(u32, 2), highlights);
     try testing.expectEqual(internals.lifecycle.Lifecycle.running, app.guard.lifecycle);
 }
 
