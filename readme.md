@@ -309,7 +309,8 @@ A render function takes `*gooey.Cx` and emits elements with `cx.render`:
 - `ui.row(style, children)`: a box that sets the style's direction to `.row`. Use `ui.box`
   for a column (the default) or when you need a key, handlers or accessibility options.
 - `ui.text(content, text)`: a text of any length. `ui.Text` has `size`, `color`, `weight`,
-  `italic`, `family`, `wrap`, `line_height`, and `alignment`. Layout shapes a long text in
+  `italic`, `family`, `wrap`, `line_height`, `alignment`, and `selectable` (see
+  [Selectable text](#selectable-text)). Layout shapes a long text in
   runs split at spaces and line breaks, so it wraps and draws as one run would; its bytes
   count against `limits.build.text_bytes_frame_max` and its lines against
   `limits.paint.glyph_count_frame_max`.
@@ -651,6 +652,36 @@ nothing) and on Shift+F10, for the nearest box with one, after the press moved f
 click-outside handlers. The handler reads the press position from `effects.inputEvent()`;
 for the key, `effects.focusedElement()` names the element to open beside.
 `components.ContextMenu` does all of this for a list of `MenuItem` rows.
+
+### Selectable text
+
+`ui.Text.selectable` lets the user select a `ui.text` or `ui.rich` with the pointer and copy
+it, as in a browser or a chat transcript:
+
+```zig
+    ui.text(message, .{ .wrap = .words, .selectable = true }),
+    ui.rich(spans, .{ .wrap = .words, .selectable = true }),
+```
+
+A press selects characters, a double click a word, and a triple click a paragraph; a drag
+extends the selection across wrapped lines and on into later selectable texts, skipping
+texts that are not selectable, and Shift+press extends it from where it started. The
+window holds one selection, within the window's content or one layer. The keymap's
+`gooey.actions.Copy` copies it and `SelectAll` selects every selectable text of its layer
+when no handler on the focus path takes them, so a focused input keeps its own; texts are
+joined with a newline when the next one starts below, else a space. Escape, a press on
+anything else, and an element taking focus clear it. A selectable text in a box with
+`on_click` still clicks when the pointer does not move; one in a box with
+`on_pointer_drag` or `draggable` does not select. The highlight is the theme's `primary`
+at 30 %, as in text fields.
+
+The selection names its ends by element id, so it survives rebuilds, scrolling, and
+growing text such as a streaming message: it clears only when an end's text is not built,
+as a virtual `List` row that scrolled away is not, or no longer starts with the bytes
+before the end. Emit records each selectable text's drawn lines and cluster positions in
+the frame, sized by `limits.records.text_hit_count_frame_max`,
+`text_line_count_frame_max`, and `text_stop_count_frame_max`. Touch presses do not
+select yet. `docs/selectable-text.md` has the design and what remains.
 
 ### Pointer capture
 

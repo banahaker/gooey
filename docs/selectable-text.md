@@ -2,10 +2,14 @@
 
 ## Status
 
-Proposed on 2026-11-22 against origin/main 0a37bfb. Not implemented. It depends on nothing
-unmerged, but "Truncation" depends on `docs/text-truncation.md`, being built on the
-`text-truncation` branch. The estimate is under "Effort", and the recommended first step
-under "First step".
+Proposed on 2026-11-22 against origin/main 0a37bfb. Phases 1 to 3 ("Effort") were
+implemented on 2026-12-17 against 4db9c07: `ui.Text.selectable`, the frame records,
+selection in one text and across sibling texts, Copy, Select All, and the highlight. The
+truncation phase and everything under "Later" remain; see "Implementation" for what was
+built, where it departs from this proposal, and "Remaining work". Sections from "Why" to
+"First step" are the proposal as written, except that "What exists today" predates the
+keymap: text fields now take Copy and Select All as `gooey.actions` bound in the keymap,
+not from `editCommand`.
 
 ## Why
 
@@ -377,6 +381,89 @@ their limits, the sink's `stop` call, and a frame query `textOffsetAt(point) ?{ 
 later phase reads, and it also unblocks other features that need a byte under the pointer:
 GPUI-style clickable ranges (links in text), per-character tooltips, and the "this text was
 cut" bit that `docs/text-truncation.md` defers.
+
+## Implementation
+
+### What was built
+
+- **API.** `ui.Text.selectable: bool = false`, on `ui.text` and `ui.rich`. Nothing else is
+  public: the window owns the selection, and the keymap's Copy and Select All act on it.
+- **Records** (`records.zig`). `TextHit` (id, bytes, laid-out `bounds`, clipped
+  `visible` box, parent hit record, fragment, pitch, lines), `TextLine` (bytes, top,
+  stops), and `TextStop` (`offset`, `x`), in three per-frame pools sized by
+  `ResourceLimits.records.text_hit_count_frame_max`, `text_line_count_frame_max`, and
+  `text_stop_count_frame_max`. Exhaustion panics with the pool, capacity, and the field
+  to raise (fail-fast modes `core-text-hits` and `core-text-stops`).
+- **Stops** (`text/render.zig`, `emit.zig`). `placeRun` reports each glyph's cluster and
+  pen position to a sink that declares `stop`; emit's glyph sink records them only for
+  selectable texts, one check per shaping run otherwise. Lines record their stops and a
+  final stop at their end, so a point maps to the nearest drawn boundary by scanning one
+  line's stops.
+- **Selection** (`text_selection.zig`). One `TextSelection` per window: `anchor` and
+  `head`, each a text id and byte offset, the gesture's mode and pressed word or paragraph,
+  and the fragment. Its texts are every selectable text from one end to the other in
+  tree order within that fragment.
+- **Router.** A left press on a selectable text whose parent is the topmost hit record
+  under the point selects by click count; Shift extends from the anchor; a drag past
+  `Capture.click_slop_px` ends the press (no click) and extends the head to the selectable
+  text nearest the pointer in the anchor's fragment. Copy and Select All, matched in the
+  keymap or chosen from a menu, act on the selection when no handler on the focus path
+  claims them; `Query.actionClaims` and `keymapClaims` report them, so the macOS Edit menu
+  enables Copy. Escape (when the focused element does not take it), a press elsewhere, and
+  focus moving to an element clear it. The pointer shows the I-beam over a selectable text
+  whose record sets no cursor.
+- **Emit.** Each frame checks that both ends' texts were drawn and still start with the
+  bytes before their offsets, or clears the selection and asks for another frame. Texts
+  between the ends are highlighted as emit walks them in tree order, with a quad appended
+  before each selected line's glyphs and sized from its stops afterwards.
+- **Clipboard.** It holds `build.text_bytes_frame_max + records.text_hit_count_frame_max`
+  bytes (or a text field's `bytes_max` if larger), so a copy of any selection fits.
+
+### Departures from the proposal
+
+1. **Validity by prefix.** An end is kept while its text still starts with the bytes before
+   it, not while the whole text is unchanged. A streaming message that grows keeps its
+   selection, which a chat transcript needs; a change before an end still clears it.
+2. **Keys come from the keymap.** Copy and Select All are `gooey.actions.Copy` and
+   `SelectAll` bindings rather than a hard-coded `editCommand` test, so apps can rebind
+   them and menu items reach them.
+3. **`nano` reserves a little.** Every profile reserves text records (`nano`: 32 texts, 128
+   lines, 1,024 stops, about 20 KB for both frames) because limit validation rejects zero
+   capacities; there is no panic at declaration for a zero budget.
+4. **Relationships.** Checked: `text_hit_count_frame_max <= element_count_frame_max` and
+   `text_stop_count_frame_max >= text_line_count_frame_max`. Not checked: lines against
+   the glyph budget, since stops are recorded only for drawn lines.
+5. **Highlight color.** The theme's `primary` at 30 %, as text fields draw it; no new theme
+   token (open question 7 stays open).
+6. **Touch.** A touch press does not select; it would fight touch scrolling.
+7. **Right-to-left runs.** Stops are kept only where offsets move forward, so a
+   right-to-left run selects as one piece.
+8. **Blank lines** draw nothing, so they record no line and show no highlight; a pointer
+   over one maps to the next drawn line.
+
+### Tests
+
+- `text_selection.zig`: point-to-offset mapping over recorded stops, word and paragraph
+  ranges, extension across texts, emit's tree-order walk, separators, nearest text, and a
+  frame filled to its text budgets.
+- `goldens/core_checks.zig`: stops against synthetic advances on wrapped lines; drag,
+  Shift, double and triple click, Escape, Select All, and Copy; a selection across texts
+  that skips a non-selectable one, with its highlight quads; clicks in clickable boxes,
+  presses elsewhere, focused inputs keeping their Copy, and unmounting; scrolling in a
+  scroll box and copying across `ui.rich` spans; a virtual `List`'s rows across rebuilds,
+  across rows, and after they unmount.
+- `fail_fast_check.zig`: `core-text-hits` and `core-text-stops`.
+
+### Remaining work
+
+- **Truncation** (phase 4): a stop for the "…" of a cut line and ends in hidden text. Today a
+  cut line records stops only for its kept bytes; Select All and a selection running
+  through a cut text still copy its hidden bytes.
+- **VOPR.** The `selectable_text` workload and model under "Tests" are not written; the
+  goldens above cover the gestures deterministically.
+- **Cachegrind.** The instruction-count target under "Performance sketch" was not measured.
+- **Accessibility, autoscroll, keyboard extension, touch selection, and the APIs under
+  "Later".**
 
 ## Later
 
