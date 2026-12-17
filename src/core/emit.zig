@@ -1056,6 +1056,8 @@ fn recordSelectableText(
     });
     const selection = &window.text_selection;
     if (!selection.active()) return;
+    // An end that moved to another fragment, as when a layer opens before its own, is gone.
+    if (place.hit.fragment != selection.fragment) return;
     // An end whose text no longer starts with the bytes before it would select other bytes.
     if (node.id == selection.anchor.id) {
         selection.anchor_seen = endKept(content, selection.anchor, selection.anchor_hash);

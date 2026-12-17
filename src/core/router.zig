@@ -1616,8 +1616,10 @@ fn applySelectionAction(window: *Window, action: u64) void {
     if (anchor == null or head == null) return clearTextSelection(window);
     if (action == actions.copy) return copySelection(window, anchor.?, head.?);
     assert(action == actions.select_all);
+    // The anchor's text is in the fragment, so it has a first and a last selectable text.
     const first = edgeText(frame, selection.fragment, .first).?;
     const last = edgeText(frame, selection.fragment, .last).?;
+    assert(frame.text_hits[anchor.?].fragment == selection.fragment);
     const last_text = frame.text(frame.text_hits[last].text).?;
     selection.anchor = .{ .id = frame.text_hits[first].id, .offset = 0 };
     selection.head = .{ .id = frame.text_hits[last].id, .offset = @intCast(last_text.len) };
@@ -1631,7 +1633,7 @@ fn applySelectionAction(window: *Window, action: u64) void {
 /// The first or last selectable text of a fragment, in tree order.
 fn edgeText(frame: *const records.Frame, fragment: u8, edge: enum { first, last }) ?u32 {
     var found: ?u32 = null;
-    var index = frame.modal_text_start;
+    var index: u32 = 0;
     while (index < frame.text_hit_count) : (index += 1) {
         if (frame.text_hits[index].fragment != fragment) continue;
         found = index;
