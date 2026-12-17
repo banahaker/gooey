@@ -19,6 +19,8 @@ const Mode = enum {
     @"core-layout-elements",
     @"core-layer-count",
     @"core-a11y-elements",
+    @"core-text-hits",
+    @"core-text-stops",
     @"core-a11y-announcement-bytes",
     @"core-opacity-range",
     @"core-fmt-full",
@@ -102,6 +104,8 @@ fn runMode(init: std.process.Init, mode: Mode) void {
         .@"core-layout-elements" => coreTick(init.gpa, init.io, CoreApp.manyBoxes),
         .@"core-layer-count" => coreTick(init.gpa, init.io, CoreApp.manyLayers),
         .@"core-a11y-elements" => coreTick(init.gpa, init.io, CoreApp.manyAccessible),
+        .@"core-text-hits" => coreTick(init.gpa, init.io, CoreApp.manySelectable),
+        .@"core-text-stops" => coreTextStops(init.gpa, init.io),
         .@"core-a11y-announcement-bytes" => coreAnnounce(init.gpa, init.io),
         .@"core-opacity-range" => coreTick(init.gpa, init.io, CoreApp.opacityRange),
         .@"core-fmt-full" => coreTick(init.gpa, init.io, CoreApp.fmt_full),
@@ -614,6 +618,17 @@ const CoreApp = struct {
         }, .{}));
     }
 
+    /// One selectable text past `records.text_hit_count_frame_max`.
+    fn manySelectable(cx: *gooey.Cx) void {
+        const count = gooey.ResourceLimits.nano.records.text_hit_count_frame_max + 1;
+        for (0..count) |_| cx.render(gooey.ui.text("a", .{ .selectable = true }));
+    }
+
+    /// One selectable line with a stop past `text_stop_count_frame_max` of `text_stop_limits`.
+    fn longSelectable(cx: *gooey.Cx) void {
+        cx.render(gooey.ui.text("abcdefghij", .{ .selectable = true }));
+    }
+
     fn manyAccessible(cx: *gooey.Cx) void {
         const count = gooey.ResourceLimits.nano.a11y.element_count_max + 1;
         for (0..count) |_| cx.render(gooey.ui.box(.{
@@ -981,6 +996,24 @@ fn coreDeinitRunning(gpa: std.mem.Allocator, io: std.Io) void {
 
 fn coreTick(gpa: std.mem.Allocator, io: std.Io, comptime render: fn (*gooey.Cx) void) void {
     const app = initCoreApp(gooey.App(CoreState, render, core_config), gpa, io);
+    app.tick(1);
+}
+
+const text_stop_limits = limits: {
+    var limits = gooey.ResourceLimits.nano;
+    limits.records.text_line_count_frame_max = 8;
+    limits.records.text_stop_count_frame_max = 8;
+    break :limits limits;
+};
+
+/// Ten letters draw eleven stops, three past the budget of eight.
+fn coreTextStops(gpa: std.mem.Allocator, io: std.Io) void {
+    const config = comptime config: {
+        var value = core_config;
+        value.limits = text_stop_limits;
+        break :config value;
+    };
+    const app = initCoreApp(gooey.App(CoreState, CoreApp.longSelectable, config), gpa, io);
     app.tick(1);
 }
 

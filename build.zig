@@ -1438,6 +1438,12 @@ const fail_fast_checks = [_]struct { mode: []const u8, stderr: []const u8 }{
     .{ .mode = "core-a11y-elements", .stderr = "a11y pool 'elements' exhausted: " ++
         "capacity 128, 128 in use, 1 requested, frame 1. Raise " ++
         "ResourceLimits.a11y.element_count_max." },
+    .{ .mode = "core-text-hits", .stderr = "record frame pool 'text hits' exhausted: " ++
+        "capacity 32, 32 in use, 1 requested, frame 1. Raise " ++
+        "ResourceLimits.records.text_hit_count_frame_max." },
+    .{ .mode = "core-text-stops", .stderr = "record frame pool 'text stops' exhausted: " ++
+        "capacity 8, 8 in use, 1 requested, frame 1. Raise " ++
+        "ResourceLimits.records.text_stop_count_frame_max." },
     .{ .mode = "core-a11y-announcement-bytes", .stderr = "a11y announcement of 129 " ++
         "bytes is longer than its slot: capacity 128 bytes, frame 1. Raise " ++
         "ResourceLimits.a11y.announcement_message_bytes_max." },
