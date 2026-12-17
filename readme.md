@@ -789,7 +789,10 @@ const CloseMenu = struct {};
 A binding with `.key_context = .named("Editor")` matches only inside a box with
 `.key_context = .named("Editor")`. `actions.zig` binds Save that way. Key strings name exact
 modifiers, such as `"cmd-shift-z"` or `"ctrl-s"`; `secondary-` means Cmd on macOS and Ctrl
-elsewhere. A binding is one keystroke: a chord such as `"ctrl-k ctrl-s"` is a compile error.
+elsewhere. Punctuation keys take their unshifted US character or their `KeyCode` name, so
+`"cmd-,"` and `"cmd-comma"` are the same binding, as are `"cmd--"` and `"cmd-minus"`; a shifted
+character such as `+` is not a key name, so bind `"cmd-shift-="` instead. A binding is one
+keystroke: a chord such as `"ctrl-k ctrl-s"` is a compile error.
 
 When several bindings match a key, the last one in `Config.keymap` wins, and the innermost
 box on the focus path that lists its action handles it. A handled key does not reach
