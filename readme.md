@@ -1095,7 +1095,8 @@ A wrapping area keeps one row mark per text byte, so each area slot reserves
 `limits.text.area.bytes_max + 1` more bytes. An edit rewraps only the paragraphs it touches;
 a width or font change rewraps the whole text once. An area with `width = null` wraps to
 its width from the previous frame, so after a resize its rows settle one frame later. A
-composition in progress is drawn on its row unwrapped until it is committed.
+composition in progress is drawn on its row unwrapped until it is committed, and on iOS the
+text geometry UIKit queries for ranges still assumes unwrapped rows.
 
 `Select` and `RadioGroup` take a fixed list and a root method. The method receives a `u32`
 position in that fixed list or an enum tag in declaration order, optionally followed by
