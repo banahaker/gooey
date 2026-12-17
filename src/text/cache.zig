@@ -705,7 +705,7 @@ test "hash table: inserts and finds keys whose probe cluster is longer than 64 s
 
     // Every key starts probing at slot 0: the worst cluster possible.
     const mask = table.len - 1;
-    const font_ptr: usize = 0x7FFF_0000_1000;
+    const font_ptr: usize = if (@sizeOf(usize) == 8) 0x7FFF_0000_1000 else 0x7FFF_1000;
     var keys: [100]GlyphKey = undefined;
     var found: usize = 0;
     var glyph_id: u32 = 0;
