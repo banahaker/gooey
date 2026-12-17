@@ -9551,3 +9551,284 @@ test "beginBox opens boxes up to the last slot of box_depth_max" {
     try testing.expect(found);
     try testing.expectEqual(@as(u32, 0), app.window.open_depth);
 }
+
+const TextSelectState = struct {
+    clicks: u32 = 0,
+    name: []const u8 = "",
+    show_last: bool = true,
+
+    fn click(self: *TextSelectState) void {
+        self.clicks += 1;
+    }
+};
+
+const TextSelectApp = gooey.App(TextSelectState, textSelectRender, .{
+    .keymap = gooey.keymaps.text_default,
+    .title = "Select",
+    .width = 400,
+    .height = 300,
+    .limits = .small,
+});
+
+fn textSelectRender(cx: *Cx) void {
+    const state = cx.state(TextSelectState);
+    cx.render(ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .height = .{ .grow = 1 } } }, .{
+        ui.box(.{ .style = .{ .width = .{ .fixed = 100 } } }, .{
+            ui.text("alpha beta gamma delta", .{ .wrap = .words, .selectable = true }),
+        }),
+        ui.text("plain words", .{}),
+        ui.box(.{ .key = .{ .name = "button" }, .on_click = cx.on(TextSelectState.click, .{}) }, .{
+            ui.text("click me", .{ .selectable = true }),
+        }),
+        components.TextInput{ .key = "name", .bind = &state.name },
+        if (state.show_last) ui.text("last words", .{ .selectable = true }) else null,
+    }));
+}
+
+const RecordingClipboard = struct {
+    bytes: [64]u8 = undefined,
+    len: u32 = 0,
+
+    fn read(context: *anyopaque, out: []u8) u32 {
+        const self: *RecordingClipboard = @ptrCast(@alignCast(context));
+        @memcpy(out[0..self.len], self.bytes[0..self.len]);
+        return self.len;
+    }
+
+    fn write(context: *anyopaque, value: []const u8) void {
+        const self: *RecordingClipboard = @ptrCast(@alignCast(context));
+        @memcpy(self.bytes[0..value.len], value);
+        self.len = @intCast(value.len);
+    }
+
+    fn written(self: *const RecordingClipboard) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+/// Where `offset` of the selectable text `content` was drawn: the x of its stop and the
+/// middle of its line, read from the rendered frame's records.
+fn textPoint(app: *TextSelectApp, content: []const u8, offset: u32) struct { x: f32, y: f32 } {
+    const frame = app.window.rendered();
+    for (frame.text_hits[0..frame.text_hit_count]) |*hit| {
+        if (!std.mem.eql(u8, frame.text(hit.text).?, content)) continue;
+        for (frame.textLines(hit)) |*line| {
+            if (offset < line.start or offset > line.start + line.length) continue;
+            for (frame.textStops(line)) |stop| {
+                if (stop.offset == offset) return .{ .x = stop.x, .y = line.top + hit.pitch / 2 };
+            }
+        }
+    }
+    unreachable;
+}
+
+fn selectKey(app: *TextSelectApp, now: *u64, key: gooey.input.KeyCode, command: bool) void {
+    app.window.queue.push(.{ .input = .{ .key_down = chord(key, .{
+        .cmd = command and builtin.os.tag == .macos,
+        .ctrl = command and builtin.os.tag != .macos,
+    }) } });
+    now.* += 1;
+    app.tick(now.*);
+}
+
+fn selectedRange(app: *const TextSelectApp) ?[2]u32 {
+    const selection = &app.window.text_selection;
+    if (!selection.active()) return null;
+    return .{ selection.start(), selection.end() };
+}
+
+/// A synthetic 16-point glyph's advance: a quarter em for a space and for i, j, and l, 0.8
+/// em for m and w, and half an em for other lowercase letters.
+fn syntheticAdvance(byte: u8) f32 {
+    return switch (byte) {
+        ' ', 'i', 'j', 'l' => 4,
+        'm', 'w' => 12.8,
+        'a'...'h', 'k', 'n'...'v', 'x'...'z' => 8,
+        else => unreachable,
+    };
+}
+
+// Goal: emit records a selectable text's drawn boundaries where the glyphs are, so presses
+// map to bytes without measuring. Method: synthetic advances (`syntheticAdvance`) wrap
+// "alpha beta gamma delta" in 100 points after "beta ", and each stop's x follows from the
+// advances alone.
+test "a selectable text records a stop at every drawn boundary of each wrapped line" {
+    const app = try testing.allocator.create(TextSelectApp);
+    defer testing.allocator.destroy(app);
+    try app.initHeadless(testing.allocator, testing.io, .{ .scale_factor = 1 });
+    defer app.deinitHeadless();
+    app.tick(0);
+    const frame = app.window.rendered();
+    try testing.expectEqual(@as(u32, 3), frame.text_hit_count);
+    const hit = &frame.text_hits[0];
+    try testing.expectEqualStrings("alpha beta gamma delta", frame.text(hit.text).?);
+    const lines = frame.textLines(hit);
+    try testing.expectEqual(@as(usize, 2), lines.len);
+    try testing.expectEqual(@as(u32, 0), lines[0].start);
+    try testing.expectEqual(@as(u32, 11), lines[1].start);
+    try testing.expectEqual(@as(u32, 11), lines[1].length);
+    try testing.expectApproxEqAbs(lines[0].top + hit.pitch, lines[1].top, 0.001);
+    for (lines) |*line| {
+        const stops = frame.textStops(line);
+        try testing.expectEqual(@as(usize, line.length + 1), stops.len);
+        var x = stops[0].x;
+        for (stops, 0..) |stop, index| {
+            try testing.expectEqual(line.start + @as(u32, @intCast(index)), stop.offset);
+            try testing.expectApproxEqAbs(x, stop.x, 0.001);
+            if (stop.offset < line.start + line.length) {
+                x += syntheticAdvance(frame.text(hit.text).?[stop.offset]);
+            }
+        }
+    }
+    try testing.expectEqualStrings("click me", frame.text(frame.text_hits[1].text).?);
+    try testing.expect(frame.text_hits[1].parent != internals.records.index_none);
+}
+
+test "a selectable text selects by drag, word, paragraph, Shift, and Select All, and copies" {
+    const app = try testing.allocator.create(TextSelectApp);
+    defer testing.allocator.destroy(app);
+    try app.initHeadless(testing.allocator, testing.io, .{ .scale_factor = 1 });
+    defer app.deinitHeadless();
+    var clipboard: RecordingClipboard = .{};
+    app.window.clipboard.service = .{
+        .context = &clipboard,
+        .read = RecordingClipboard.read,
+        .write = RecordingClipboard.write,
+    };
+    var now: u64 = 0;
+    app.tick(now);
+    const content = "alpha beta gamma delta";
+
+    // A drag from "beta" on the first line to after "gamma" on the second selects across
+    // the wrap, shows the I-beam, and copies exactly those bytes.
+    const from = textPoint(app, content, 6);
+    const to = textPoint(app, content, 16);
+    pushPointer(app, .down, from.x + 1, from.y, 1, false);
+    pushPointer(app, .drag, to.x + 1, to.y, 0, false);
+    now += 1;
+    app.tick(now);
+    try testing.expectEqual(gooey.ui.CursorShape.text, app.window.cursor);
+    pushPointer(app, .up, to.x + 1, to.y, 1, false);
+    selectKey(app, &now, .c, true);
+    try testing.expectEqual([2]u32{ 6, 16 }, selectedRange(app).?);
+    try testing.expectEqualStrings("beta gamma", clipboard.written());
+
+    // Shift extends the same selection from its anchor.
+    const shifted = textPoint(app, content, 22);
+    pushPointer(app, .down, shifted.x - 1, shifted.y, 1, true);
+    pushPointer(app, .up, shifted.x - 1, shifted.y, 1, true);
+    now += 1;
+    app.tick(now);
+    try testing.expectEqual([2]u32{ 6, 22 }, selectedRange(app).?);
+
+    // A double click selects the word under the pointer; a triple click its paragraph.
+    const delta = textPoint(app, content, 18);
+    pushPointer(app, .down, delta.x + 1, delta.y, 2, false);
+    pushPointer(app, .up, delta.x + 1, delta.y, 2, false);
+    selectKey(app, &now, .c, true);
+    try testing.expectEqualStrings("delta", clipboard.written());
+    pushPointer(app, .down, delta.x + 1, delta.y, 3, false);
+    pushPointer(app, .up, delta.x + 1, delta.y, 3, false);
+    now += 1;
+    app.tick(now);
+    try testing.expectEqual([2]u32{ 0, 22 }, selectedRange(app).?);
+
+    // Escape clears; a click leaves an empty selection that Select All fills, and Copy with
+    // nothing selected keeps the clipboard.
+    selectKey(app, &now, .escape, false);
+    try testing.expectEqual(@as(?[2]u32, null), selectedRange(app));
+    const last = textPoint(app, "last words", 2);
+    pushPointer(app, .down, last.x, last.y, 1, false);
+    pushPointer(app, .up, last.x, last.y, 1, false);
+    selectKey(app, &now, .c, true);
+    try testing.expectEqualStrings("delta", clipboard.written());
+    selectKey(app, &now, .a, true);
+    try testing.expectEqual([2]u32{ 0, 10 }, selectedRange(app).?);
+    selectKey(app, &now, .c, true);
+    try testing.expectEqualStrings("last words", clipboard.written());
+    try testing.expectEqual(internals.lifecycle.Lifecycle.running, app.guard.lifecycle);
+}
+
+test "a text selection yields to clicks, presses elsewhere, focused inputs, and unmounting" {
+    const app = try testing.allocator.create(TextSelectApp);
+    defer testing.allocator.destroy(app);
+    try app.initHeadless(testing.allocator, testing.io, .{ .scale_factor = 1 });
+    defer app.deinitHeadless();
+    var clipboard: RecordingClipboard = .{};
+    app.window.clipboard.service = .{
+        .context = &clipboard,
+        .read = RecordingClipboard.read,
+        .write = RecordingClipboard.write,
+    };
+    var now: u64 = 0;
+    app.tick(now);
+
+    // A press on a selectable text in a clickable box still clicks when it does not move;
+    // a press that drags past the click slop selects instead and does not click.
+    const button = textPoint(app, "click me", 1);
+    pushPointer(app, .down, button.x, button.y, 1, false);
+    pushPointer(app, .up, button.x, button.y, 1, false);
+    now += 1;
+    app.tick(now);
+    try testing.expectEqual(@as(u32, 1), app.state.clicks);
+    const button_end = textPoint(app, "click me", 5);
+    pushPointer(app, .down, button.x, button.y, 1, false);
+    pushPointer(app, .drag, button_end.x, button_end.y, 0, false);
+    pushPointer(app, .up, button_end.x, button_end.y, 1, false);
+    now += 1;
+    app.tick(now);
+    try testing.expectEqual(@as(u32, 1), app.state.clicks);
+    try testing.expectEqual([2]u32{ 1, 5 }, selectedRange(app).?);
+
+    // A press on a text that is not selectable clears the selection.
+    const plain = nodeBoundsOfText(app, "plain words");
+    pushPointer(app, .down, plain.x + 2, plain.y + 2, 1, false);
+    pushPointer(app, .up, plain.x + 2, plain.y + 2, 1, false);
+    now += 1;
+    app.tick(now);
+    try testing.expectEqual(@as(?[2]u32, null), selectedRange(app));
+
+    // Focusing an input takes the selection over, and its own Copy wins.
+    const last = textPoint(app, "last words", 0);
+    pushPointer(app, .down, last.x, last.y, 2, false);
+    pushPointer(app, .up, last.x, last.y, 2, false);
+    now += 1;
+    app.tick(now);
+    try testing.expectEqual([2]u32{ 0, 4 }, selectedRange(app).?);
+    const field = nodeNamed(&app.window, .textbox, "").?.bounds;
+    pushPointer(app, .down, field.x + 4, field.y + 4, 1, false);
+    pushPointer(app, .up, field.x + 4, field.y + 4, 1, false);
+    app.window.queue.push(.{ .input = .{ .text_input = .{ .text = "abc" } } });
+    now += 1;
+    app.tick(now);
+    try testing.expectEqual(@as(?[2]u32, null), selectedRange(app));
+    selectKey(app, &now, .a, true);
+    selectKey(app, &now, .c, true);
+    try testing.expectEqualStrings("abc", clipboard.written());
+
+    // A selected text that unmounts takes its selection with it.
+    pushPointer(app, .down, last.x, last.y, 2, false);
+    pushPointer(app, .up, last.x, last.y, 2, false);
+    now += 1;
+    app.tick(now);
+    try testing.expectEqual([2]u32{ 0, 4 }, selectedRange(app).?);
+    app.state.show_last = false;
+    app.window.render_requested = true;
+    now += 1;
+    app.tick(now);
+    try testing.expectEqual(@as(?[2]u32, null), selectedRange(app));
+    try testing.expectEqual(internals.lifecycle.Lifecycle.running, app.guard.lifecycle);
+}
+
+/// The box of the first drawn glyph run of a non-selectable text, from its paint records.
+fn nodeBoundsOfText(app: *TextSelectApp, content: []const u8) internals.records.Rect {
+    const window = &app.window;
+    for (window.nodes[0..window.node_count], 0..) |*node, index| {
+        if (node.kind != .text) continue;
+        const text = window.rendered().text(node.text) orelse continue;
+        if (!std.mem.eql(u8, text, content)) continue;
+        const box = window.layout.elements.items()[index].computed.bounding_box;
+        return .{ .x = box.x, .y = box.y, .width = box.width, .height = box.height };
+    }
+    unreachable;
+}

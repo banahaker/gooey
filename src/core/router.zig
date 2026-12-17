@@ -12,6 +12,7 @@ const text_engine = @import("text_engine.zig");
 const debugger = @import("debugger.zig");
 const a11y_types = @import("../accessibility/types.zig");
 const touch_mod = @import("touch.zig");
+const text_selection = @import("text_selection.zig");
 
 const assert = std.debug.assert;
 
@@ -82,7 +83,8 @@ pub const Query = struct {
     pub fn actionClaims(self: *const Query, action: u64) bool {
         assert(self.window.phase != .build);
         assert(action != 0);
-        return findActionHandler(self.window, action, 0) != null;
+        if (findActionHandler(self.window, action, 0) != null) return true;
+        return selectionClaims(self.window, action);
     }
 
     pub fn keymapClaims(self: *const Query, key: input.KeyEvent) bool {
@@ -90,7 +92,8 @@ pub const Query = struct {
         if (debugger.isToggle(&key)) return true;
         if (debugger.navigates(self.window, &key)) return true;
         if (focusComposing(self.window)) return false;
-        return findAction(self.window, &key) != null;
+        if (findAction(self.window, &key) != null) return true;
+        return selectionAction(self.window, &key) != null;
     }
 
     pub fn pressClaims(self: *const Query, point: Point) bool {
@@ -179,7 +182,10 @@ pub fn route(window: *Window, event: *const events.Event) void {
 fn routeAction(window: *Window, command: events.ActionCommand) void {
     window.assertPhase(.drain);
     assert(command.action != 0);
-    const found = findActionHandler(window, command.action, command.arg) orelse return;
+    const found = findActionHandler(window, command.action, command.arg) orelse {
+        if (selectionClaims(window, command.action)) applySelectionAction(window, command.action);
+        return;
+    };
     assert(found.action == command.action);
     var effects = handler_mod.Effects.init(null, found.id);
     effects.action = found.action;
@@ -251,6 +257,7 @@ fn routeInput(window: *Window, event: *const input.InputEvent) void {
 fn releasePointer(window: *Window, event: *const input.InputEvent, point: Point) void {
     const mouse = &event.mouse_up;
     if (window.scroll_drag != .root and mouse.button == .left) endScrollDrag(window);
+    if (mouse.button == .left) window.text_selection.dragging = false;
     if (window.capture.id != .root and window.capture.button == mouse.button) {
         finishCapture(window, event, .end, point);
     }
@@ -274,11 +281,13 @@ fn movePointer(window: *Window, event: *const input.InputEvent, point: Point, sl
     if (window.scroll_drag != .root) dragScrollbar(window, point);
     if (window.capture.id != .root) moveCapture(window, event, point, slop);
     if (window.drag.phase != .idle and !window.drag.keyboard) moveDrag(window, point, slop);
+    if (window.text_selection.dragging) dragText(window, point, slop);
 }
 
 fn cancelPointer(window: *Window, event: *const input.InputEvent) void {
     assert(event.* == .pointer_cancelled);
     if (window.scroll_drag != .root) endScrollDrag(window);
+    window.text_selection.dragging = false;
     if (window.capture.id != .root) {
         finishCapture(window, event, .cancel, capturePoint(window));
     }
@@ -780,8 +789,96 @@ fn press(window: *Window, event: *const input.InputEvent, point: Point) void {
         index = frame.hits[index].parent;
     }
     setFocus(window, focus_id, false);
+    if (left) pressText(window, event, point, .{ .target = target, .gesture = gesture });
     if (capturing) deliverCapture(window, event, .begin, point);
     if (context) contextMenu(window, event, target);
+}
+
+/// A left press on a selectable text starts a selection there, in characters, words, or
+/// paragraphs by click count, or extends the text's selection with Shift. A press anywhere
+/// else clears it. A box whose `on_pointer_drag` or `draggable` owns the gesture keeps it.
+fn pressText(
+    window: *Window,
+    event: *const input.InputEvent,
+    point: Point,
+    under: struct { target: u32, gesture: u32 },
+) void {
+    const mouse = &event.mouse_down;
+    assert(mouse.button == .left);
+    // A finger scrolls or taps; selecting by touch is not supported yet.
+    if (window.touch.mode != .idle) return clearTextSelection(window);
+    const selection = &window.text_selection;
+    const frame = window.rendered();
+    const found = if (under.gesture == index_none)
+        text_selection.textAt(frame, .{ .x = point.x, .y = point.y }, under.target)
+    else
+        null;
+    const index = found orelse return clearTextSelection(window);
+    const hit = &frame.text_hits[index];
+    const text = frame.text(hit.text).?;
+    const at = text_selection.pointIn(frame, hit, .{ .x = point.x, .y = point.y });
+    const mode = selectionModeOf(mouse.click_count);
+    const range = text_selection.rangeAt(text, mode, at);
+    if (mouse.modifiers.shift and selection.active() and selection.id == hit.id) {
+        selection.origin = .{ .start = selection.anchor, .end = selection.anchor };
+        text_selection.extend(selection, range);
+    } else {
+        selection.* = .none;
+        selection.id = hit.id;
+        selection.anchor = range.start;
+        selection.head = range.end;
+        selection.origin = range;
+    }
+    selection.mode = mode;
+    selection.prefix_hash = text_selection.prefixHash(text, selection.end());
+    selection.dragging = true;
+    selection.moved = false;
+    selection.press = .{ .x = point.x, .y = point.y };
+    window.render_requested = true;
+    assert(selection.end() <= text.len);
+}
+
+fn selectionModeOf(click_count: u32) text_selection.Mode {
+    if (click_count >= 3) return .line;
+    if (click_count == 2) return .word;
+    return .char;
+}
+
+fn clearTextSelection(window: *Window) void {
+    if (!window.text_selection.active()) return;
+    window.text_selection = .none;
+    window.render_requested = true;
+}
+
+/// Extends the held selection to the point once the pointer leaves the press's click slop.
+/// Leaving it ends the press, so a selectable text inside a clickable box does not click.
+fn dragText(window: *Window, point: Point, slop: f32) void {
+    const selection = &window.text_selection;
+    assert(selection.dragging);
+    assert(selection.active());
+    if (!selection.moved) {
+        const dx = point.x - selection.press.x;
+        const dy = point.y - selection.press.y;
+        if (dx * dx + dy * dy <= slop * slop) return;
+        selection.moved = true;
+        setPressLength(window, 0);
+    }
+    const frame = window.rendered();
+    const index = text_selection.findText(frame, selection.id) orelse {
+        selection.dragging = false;
+        return;
+    };
+    const hit = &frame.text_hits[index];
+    if (hit.lines_count == 0) return;
+    const text = frame.text(hit.text).?;
+    const at = text_selection.pointIn(frame, hit, .{ .x = point.x, .y = point.y });
+    const anchor = selection.anchor;
+    const head = selection.head;
+    text_selection.extend(selection, text_selection.rangeAt(text, selection.mode, at));
+    if (selection.anchor == anchor and selection.head == head) return;
+    selection.prefix_hash = text_selection.prefixHash(text, selection.end());
+    window.render_requested = true;
+    assert(selection.end() <= text.len);
 }
 
 fn setPressLength(window: *Window, len: u32) void {
@@ -1314,6 +1411,9 @@ fn keyToFocus(window: *Window, event: *const input.InputEvent) void {
             if (effects.click_request) |id| clickRequested(window, id, event);
             return;
         }
+        if (selectionAction(window, &event.key_down)) |action| {
+            return applySelectionAction(window, action);
+        }
     }
     const frame = window.rendered();
     const target = findRecord(frame, window.focus);
@@ -1323,12 +1423,14 @@ fn keyToFocus(window: *Window, event: *const input.InputEvent) void {
         if (event.* == .key_down and event.key_down.key == .tab) {
             moveFocus(window, event.key_down.modifiers.shift);
         }
+        if (event.* == .key_down and clearsSelection(&event.key_down)) clearTextSelection(window);
         return;
     }
     if (bubble(window, event, target, .key)) return;
     if (event.* != .key_down) return;
     const key = &event.key_down;
     assert(target < frame.hit_count);
+    if (clearsSelection(key) and window.text_selection.active()) return clearTextSelection(window);
     if (key.key == .tab) {
         moveFocus(window, key.modifiers.shift);
     } else {
@@ -1459,6 +1561,58 @@ fn findActionHandler(window: *const Window, action: u64, arg: u64) ?FoundAction 
         return .{ .id = record.id, .handler = handler, .action = action, .arg = arg };
     }
     return null;
+}
+
+/// Copy and Select All bound in the keymap act on the text selection when no handler on
+/// the focus path takes them, as the router's other defaults do. Copy needs a non-empty
+/// selection; Select All needs only a pressed text, which it selects whole.
+fn selectionAction(window: *const Window, key: *const input.KeyEvent) ?u64 {
+    if (!window.text_selection.active()) return null;
+    if (window.keymap.len == 0) return null;
+    const found = keymap.match(window.keymap, key, FocusPath.init(window)) orelse return null;
+    assert(found.action != 0);
+    if (findActionHandler(window, found.action, found.arg) != null) return null;
+    if (!selectionClaims(window, found.action)) return null;
+    return found.action;
+}
+
+fn selectionClaims(window: *const Window, action: u64) bool {
+    assert(action != 0);
+    const selection = &window.text_selection;
+    if (!selection.active()) return false;
+    if (action == actions.copy) return selection.anchor != selection.head;
+    return action == actions.select_all;
+}
+
+fn applySelectionAction(window: *Window, action: u64) void {
+    assert(selectionClaims(window, action));
+    const selection = &window.text_selection;
+    const frame = window.rendered();
+    const index = text_selection.findText(frame, selection.id) orelse
+        return clearTextSelection(window);
+    const text = frame.text(frame.text_hits[index].text).?;
+    assert(selection.end() <= text.len);
+    if (action == actions.copy) {
+        // The clipboard holds a frame's text bytes, so a copy is never cut.
+        assert(selection.end() - selection.start() <= window.clipboard.buffer.len);
+        window.clipboard.write(text[selection.start()..selection.end()]);
+        return;
+    }
+    assert(action == actions.select_all);
+    const whole: u32 = @intCast(text.len);
+    selection.anchor = 0;
+    selection.head = whole;
+    selection.origin = .{ .start = 0, .end = whole };
+    selection.mode = .char;
+    selection.dragging = false;
+    selection.prefix_hash = text_selection.prefixHash(text, whole);
+    window.render_requested = true;
+}
+
+fn clearsSelection(key: *const input.KeyEvent) bool {
+    const modifiers = key.modifiers;
+    if (modifiers.cmd or modifiers.ctrl or modifiers.alt or modifiers.shift) return false;
+    return key.key == .escape;
 }
 
 const text_engines = .{ text_engine.InputEngine, text_engine.AreaEngine, text_engine.EditorEngine };
@@ -1805,6 +1959,8 @@ fn copySaveOptions(window: *Window, options: *handler_mod.SavePromptOptions) voi
 
 pub fn setFocus(window: *Window, id: ElementId, visible: bool) void {
     if (window.focus == id and window.focus_visible == visible) return;
+    // An element taking focus takes the selection over, as a browser's input does.
+    if (id != .root and id != window.focus) clearTextSelection(window);
     window.focus = id;
     window.focus_visible = visible;
     window.focus_reveal = visible;
@@ -1843,6 +1999,9 @@ pub fn updateHover(window: *Window) void {
     const captured = window.capture.id != .root;
     window.cursor = if (captured) window.capture.cursor else cursorOf(frame, target);
     if (len == 0 and !captured) assert(window.cursor == .default);
+    if (!captured and window.cursor == .default and overText(window, frame, target)) {
+        window.cursor = .text;
+    }
     updateOver(window, frame, target);
     const same = len == window.hover_len and
         std.mem.eql(ElementId, path[0..len], window.hover_path[0..len]);
@@ -1890,6 +2049,16 @@ fn moveKeyboardPoint(window: *Window, bounds: records.Rect) void {
     drag.x = centre.x;
     drag.y = centre.y;
     window.render_requested = true;
+}
+
+/// Whether the pointer shows the I-beam for a selectable text: over one that a press would
+/// select, or anywhere while a selection drag holds the pointer.
+fn overText(window: *const Window, frame: *const records.Frame, target: u32) bool {
+    if (window.text_selection.dragging) return true;
+    const pointer = window.pointer orelse return false;
+    const point: text_selection.Point = .{ .x = pointer.x, .y = pointer.y };
+    if (gestureIndex(frame, target) != index_none) return false;
+    return text_selection.textAt(frame, point, target) != null;
 }
 
 fn cursorOf(frame: *const records.Frame, index_start: u32) element.CursorShape {
