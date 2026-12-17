@@ -2564,3 +2564,134 @@ test "an input scrolls for caret moves, Home/End, shrinking text, preedit, and s
     engine.followHorizontalWith(fake, view);
     try std.testing.expectEqual(@as(f32, 0), engine.scroll_x);
 }
+
+const MonospaceTest = struct {
+    pub fn measureText(_: @This(), _: anytype, value: []const u8, _: anytype) !f32 {
+        const count = std.unicode.utf8CountCodepoints(value) catch value.len;
+        return @floatFromInt(count * 10);
+    }
+};
+
+fn expectRowsWrappedFully(engine: *const AreaEngine, width: f32) !void {
+    var expected: [33]u8 = undefined;
+    try std.testing.expect(engine.len + 1 <= expected.len);
+    text_wrap.marksReset(&expected, engine.text());
+    if (engine.len > 0) {
+        text_wrap.wrapParagraphs(MonospaceTest{}, engine.text(), &expected, width, .{
+            .from = 0,
+            .through = engine.len,
+        });
+    }
+    const count = engine.len + 1;
+    try std.testing.expectEqualSlices(u8, expected[0..count], engine.row_marks[0..count]);
+}
+
+// Goal: edits between builds keep the rows exact. Method: several splices, an undo, and an
+// in-place truncation of the bound text happen with no wrap between them; the next wrap
+// must equal wrapping the final text from scratch.
+test "an area rewraps exactly what edits since the last build touched" {
+    var t: TestOf(.area) = undefined;
+    t.init();
+    const engine = &t.engine;
+    const options = WrapOptions{ .width = 50, .point_size = 14 };
+    engine.insert("one two three four");
+    engine.wrapRowsWith(MonospaceTest{}, options);
+    try expectRowsWrappedFully(engine, 50);
+    try std.testing.expectEqual(@as(u32, 4), engine.rowCount());
+
+    engine.cursor = 4;
+    engine.anchor = 4;
+    engine.insert("x");
+    engine.cursor = 12;
+    engine.anchor = 9;
+    engine.insert("\n");
+    engine.backspace();
+    engine.undo();
+    engine.wrapRowsWith(MonospaceTest{}, options);
+    try expectRowsWrappedFully(engine, 50);
+
+    var bound: []const u8 = engine.text();
+    engine.syncBound(&bound);
+    bound = engine.bytes[0..7];
+    engine.syncBound(&bound);
+    engine.wrapRowsWith(MonospaceTest{}, options);
+    try expectRowsWrappedFully(engine, 50);
+
+    engine.wrapRowsWith(MonospaceTest{}, .{ .width = 20, .point_size = 14 });
+    try expectRowsWrappedFully(engine, 20);
+    engine.wrapRowsWith(MonospaceTest{}, .{ .width = 0, .point_size = 14 });
+    try std.testing.expectEqual(@as(u32, 1), engine.rowCount());
+}
+
+// Goal: line motions and deletions follow visual rows, and the upstream caret keeps the row
+// the user sees. Rows of "one two three four" at 50 wide: "one " | "two " | "three " | "four".
+test "an area's line motions and deletions act on the visual row" {
+    var t: TestOf(.area) = undefined;
+    t.init();
+    const engine = &t.engine;
+    engine.insert("one two three four");
+    engine.wrapRowsWith(MonospaceTest{}, .{ .width = 50, .point_size = 14 });
+    engine.cursor = 5;
+    engine.anchor = 5;
+    try std.testing.expect(t.run(.move_line_end));
+    try std.testing.expectEqual(@as(u32, 8), engine.cursor);
+    try std.testing.expect(engine.caret_upstream);
+    try std.testing.expectEqual(@as(u32, 1), engine.caretRow());
+    try std.testing.expect(t.run(.move_line_end));
+    try std.testing.expectEqual(@as(u32, 8), engine.cursor);
+    try std.testing.expect(t.run(.move_line_start));
+    try std.testing.expectEqual(@as(u32, 4), engine.cursor);
+    try std.testing.expect(!engine.caret_upstream);
+
+    try std.testing.expect(t.run(.select_line_end));
+    try std.testing.expectEqual(@as(u32, 4), engine.anchor);
+    try std.testing.expectEqual(@as(u32, 8), engine.cursor);
+    try std.testing.expect(engine.caret_upstream);
+
+    try std.testing.expect(t.run(.move_text_start));
+    try std.testing.expect(t.run(.move_line_end));
+    try std.testing.expectEqual(@as(u32, 4), engine.cursor);
+    try std.testing.expect(t.run(.move_down));
+    try std.testing.expectEqual(@as(u32, 8), engine.cursor);
+    try std.testing.expect(engine.caret_upstream);
+    try std.testing.expectEqual(@as(u32, 1), engine.caretRow());
+    try std.testing.expect(t.run(.move_down));
+    try std.testing.expectEqual(@as(u32, 12), engine.cursor);
+    try std.testing.expect(!engine.caret_upstream);
+    try std.testing.expectEqual(@as(u32, 2), engine.caretRow());
+    try std.testing.expect(t.run(.move_down));
+    try std.testing.expectEqual(@as(u32, 18), engine.cursor);
+    try std.testing.expect(!engine.caret_upstream);
+    try std.testing.expect(t.run(.move_down));
+    try std.testing.expectEqual(@as(u32, 18), engine.cursor);
+
+    engine.cursor = 14;
+    engine.anchor = 14;
+    engine.caret_upstream = true;
+    try std.testing.expect(t.run(.delete_line_start));
+    try std.testing.expectEqualStrings("one two four", engine.text());
+    engine.wrapRowsWith(MonospaceTest{}, .{ .width = 50, .point_size = 14 });
+    try expectRowsWrappedFully(engine, 50);
+    engine.cursor = 0;
+    engine.anchor = 0;
+    try std.testing.expect(t.run(.move_up));
+    try std.testing.expectEqual(@as(u32, 0), engine.cursor);
+}
+
+// Goal: a composition over a selection that spans rows paints on one row, so the painted
+// row count drops by the rows the selection spans.
+test "an area's composition collapses the rows its replaced range spans" {
+    var t: TestOf(.area) = undefined;
+    t.init();
+    const engine = &t.engine;
+    engine.insert("one two three four");
+    engine.wrapRowsWith(MonospaceTest{}, .{ .width = 50, .point_size = 14 });
+    try std.testing.expectEqual(@as(u32, 4), engine.displayRowCount());
+    engine.anchor = 2;
+    engine.cursor = 9;
+    engine.setPreedit("x");
+    try std.testing.expectEqual(@as(u32, 2), engine.displayRowCount());
+    try std.testing.expectEqual(@as(u32, 0), engine.caretRow());
+    engine.setPreedit("");
+    try std.testing.expectEqual(@as(u32, 4), engine.displayRowCount());
+}
