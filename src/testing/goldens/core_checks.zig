@@ -734,6 +734,110 @@ test "a filling TextArea draws at the window's new width in the resize's own fra
     try testing.expectEqual(internals.lifecycle.Lifecycle.running, app.guard.lifecycle);
 }
 
+const WrapAreaState = struct { notes: []const u8 = "" };
+
+const WrapAreaApp = gooey.App(WrapAreaState, wrapAreaRender, .{
+    .keymap = gooey.keymaps.text_default,
+    .title = "Wrap area",
+    .width = 300,
+    .height = 200,
+    .limits = .small,
+});
+
+fn wrapAreaRender(cx: *Cx) void {
+    const state = cx.state(WrapAreaState);
+    cx.render(ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .height = .{ .grow = 1 } } }, .{
+        components.TextArea{
+            .key = "notes",
+            .bind = &state.notes,
+            .width = 120,
+            .rows = 1,
+            .rows_max = 3,
+            .wrap = .words,
+        },
+    }));
+}
+
+fn wrapAreaKey(app: *WrapAreaApp, now: *u64, key: gooey.input.KeyCode) void {
+    app.window.queue.push(.{ .input = .{ .key_down = chord(key, .{}) } });
+    now.* += 1;
+    app.tick(now.*);
+}
+
+// Goal: a wrapping TextArea moves, hits, grows, and scrolls by visual rows. Method: synthetic
+// glyphs are 8 points for lowercase and 4 for a space, and the text box is 120 - 2 * 9 inset
+// - 8 scrollbar = 94 wide, so "aaaa bbbb cccc dddd eeee" wraps after each "bbbb " and
+// "dddd ": rows start at offsets 0, 10, and 20.
+test "a wrapping TextArea moves by visual rows, hits them, and grows to rows_max" {
+    const app = try testing.allocator.create(WrapAreaApp);
+    defer testing.allocator.destroy(app);
+    try app.initHeadless(testing.allocator, testing.io, .{ .scale_factor = 1 });
+    defer app.deinitHeadless();
+    const query = internals.Query{ .window = &app.window };
+    var now: u64 = 0;
+    app.tick(now);
+    const inset: f32 = 9;
+    const one_row = nodeNamed(&app.window, .textarea, "").?.bounds;
+    app.window.queue.push(.{ .input = .{ .mouse_down = mouse(inset + 1, inset + 1) } });
+    app.window.queue.push(.{ .input = .{ .mouse_up = mouse(inset + 1, inset + 1) } });
+    app.window.queue.push(.{ .input = .{ .text_input = .{ .text = "aaaa bbbb cccc dddd eeee" } } });
+    now += 1;
+    app.tick(now);
+    now += 1;
+    app.tick(now);
+    var caret = query.imeCursorRect().?;
+    const line_height = caret.height;
+    const three_rows = nodeNamed(&app.window, .textarea, "").?.bounds;
+    try testing.expectApproxEqAbs(one_row.height + 2 * line_height, three_rows.height, 0.001);
+    try testing.expectApproxEqAbs(inset + 2 * line_height, caret.y, 0.001);
+    try testing.expectApproxEqAbs(inset + 32, caret.x, 0.001);
+
+    // Up keeps the byte column on the row above; End stops at that row's soft break and
+    // shows the caret at the row's end, not at the start of the next row.
+    wrapAreaKey(app, &now, .up);
+    try testing.expectEqual(@as(u32, 14), query.imeSelectedRange().?.offset);
+    wrapAreaKey(app, &now, .end);
+    caret = query.imeCursorRect().?;
+    try testing.expectEqual(@as(u32, 20), query.imeSelectedRange().?.offset);
+    try testing.expectApproxEqAbs(inset + line_height, caret.y, 0.001);
+    try testing.expectApproxEqAbs(inset + 72, caret.x, 0.001);
+    wrapAreaKey(app, &now, .home);
+    try testing.expectEqual(@as(u32, 10), query.imeSelectedRange().?.offset);
+    try testing.expectApproxEqAbs(inset, query.imeCursorRect().?.x, 0.001);
+    wrapAreaKey(app, &now, .down);
+    caret = query.imeCursorRect().?;
+    try testing.expectEqual(@as(u32, 20), query.imeSelectedRange().?.offset);
+    try testing.expectApproxEqAbs(inset + 2 * line_height, caret.y, 0.001);
+    try testing.expectApproxEqAbs(inset, caret.x, 0.001);
+
+    // A click past the first row's end lands on its soft break, at the end of that row.
+    const past_end = mouse(inset + 90, inset + line_height / 2);
+    app.window.queue.push(.{ .input = .{ .mouse_down = past_end } });
+    app.window.queue.push(.{ .input = .{ .mouse_up = past_end } });
+    now += 1;
+    app.tick(now);
+    now += 1;
+    app.tick(now);
+    caret = query.imeCursorRect().?;
+    try testing.expectEqual(@as(u32, 10), query.imeSelectedRange().?.offset);
+    try testing.expectApproxEqAbs(inset, caret.y, 0.001);
+    try testing.expectApproxEqAbs(inset + 72, caret.x, 0.001);
+
+    // Past rows_max the area stops growing and scrolls to keep the caret in view.
+    wrapAreaKey(app, &now, .end);
+    app.window.queue.push(.{ .input = .{ .text_input = .{ .text = "\nffff\ngggg" } } });
+    now += 1;
+    app.tick(now);
+    now += 1;
+    app.tick(now);
+    const capped = nodeNamed(&app.window, .textarea, "").?.bounds;
+    try testing.expectApproxEqAbs(three_rows.height, capped.height, 0.001);
+    caret = query.imeCursorRect().?;
+    try testing.expectApproxEqAbs(inset + 2 * line_height, caret.y, 0.001);
+    try testing.expectEqualStrings("aaaa bbbb \nffff\nggggcccc dddd eeee", app.state.notes);
+    try testing.expectEqual(internals.lifecycle.Lifecycle.running, app.guard.lifecycle);
+}
+
 const EditorState = struct { source: []const u8 = "" };
 
 const editor_limits = limits: {
