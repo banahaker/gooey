@@ -104,8 +104,7 @@ fn runMode(init: std.process.Init, mode: Mode) void {
         .@"core-layout-elements" => coreTick(init.gpa, init.io, CoreApp.manyBoxes),
         .@"core-layer-count" => coreTick(init.gpa, init.io, CoreApp.manyLayers),
         .@"core-a11y-elements" => coreTick(init.gpa, init.io, CoreApp.manyAccessible),
-        .@"core-text-hits" => coreTick(init.gpa, init.io, CoreApp.manySelectable),
-        .@"core-text-stops" => coreTextStops(init.gpa, init.io),
+        .@"core-text-hits", .@"core-text-stops" => coreTextRecords(init.gpa, init.io, mode),
         .@"core-a11y-announcement-bytes" => coreAnnounce(init.gpa, init.io),
         .@"core-opacity-range" => coreTick(init.gpa, init.io, CoreApp.opacityRange),
         .@"core-fmt-full" => coreTick(init.gpa, init.io, CoreApp.fmt_full),
@@ -1006,8 +1005,11 @@ const text_stop_limits = limits: {
     break :limits limits;
 };
 
-/// Ten letters draw eleven stops, three past the budget of eight.
-fn coreTextStops(gpa: std.mem.Allocator, io: std.Io) void {
+/// One selectable text past the nano budget of text hits, or ten letters that draw eleven
+/// stops, three past `text_stop_limits`' budget of eight.
+fn coreTextRecords(gpa: std.mem.Allocator, io: std.Io, mode: Mode) void {
+    if (mode == .@"core-text-hits") return coreTick(gpa, io, CoreApp.manySelectable);
+    std.debug.assert(mode == .@"core-text-stops");
     const config = comptime config: {
         var value = core_config;
         value.limits = text_stop_limits;

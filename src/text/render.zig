@@ -263,7 +263,13 @@ fn placeRun(
 
 /// Tells a sink that records stops where each glyph's cluster starts: byte `offset` plus the
 /// cluster, at the pen position the glyph is placed from.
-fn placeStops(glyphs: []const ShapedGlyph, offset: usize, x: f32, size_scale: f32, sink: anytype) void {
+fn placeStops(
+    glyphs: []const ShapedGlyph,
+    offset: usize,
+    x: f32,
+    size_scale: f32,
+    sink: anytype,
+) void {
     std.debug.assert(size_scale > 0);
     std.debug.assert(std.math.isFinite(x));
     var pen = x;

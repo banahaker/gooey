@@ -816,7 +816,8 @@ fn pressText(
     const index = found orelse return clearTextSelection(window);
     const hit = &frame.text_hits[index];
     const mode = selectionModeOf(mouse.click_count);
-    const range = text_selection.rangeAt(frame.text(hit.text).?, mode, textPointAt(frame, index, point));
+    const at = textPointAt(frame, index, point);
+    const range = text_selection.rangeAt(frame.text(hit.text).?, mode, at);
     const anchor_index = if (selection.active() and selection.fragment == hit.fragment)
         text_selection.findText(frame, selection.anchor.id)
     else
@@ -1646,8 +1647,9 @@ fn edgeText(frame: *const records.Frame, fragment: u8, edge: enum { first, last 
 fn copySelection(window: *Window, anchor: u32, head: u32) void {
     const frame = window.rendered();
     const selection = &window.text_selection;
-    const anchor_at: text_selection.Position = .{ .index = anchor, .offset = selection.anchor.offset };
-    const head_at: text_selection.Position = .{ .index = head, .offset = selection.head.offset };
+    const Position = text_selection.Position;
+    const anchor_at: Position = .{ .index = anchor, .offset = selection.anchor.offset };
+    const head_at: Position = .{ .index = head, .offset = selection.head.offset };
     const first = if (head_at.before(anchor_at)) head_at else anchor_at;
     const last = if (head_at.before(anchor_at)) anchor_at else head_at;
     const clipboard = &window.clipboard;

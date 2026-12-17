@@ -860,6 +860,21 @@ fn initWindowRequests(self: *Window) void {
 /// Readies a reserved extra window for a new open as `kind`: it forgets the last open's
 /// focus, pointer, and gestures and builds a frame. Its retained state sweeps as usual, and
 /// a frame still in flight from the last open presents first.
+/// Forgets the pointer and every gesture it holds: a press, a scrollbar drag, a capture, a
+/// drag and drop, and the text selection.
+fn resetPointerGestures(self: *Window) void {
+    self.press_len = 0;
+    self.press_over_start = 0;
+    self.press_clickable = 0;
+    self.scroll_drag = .root;
+    self.capture = Capture.none;
+    self.drag = Drag.idle;
+    self.text_selection = .none;
+    self.pointer = null;
+    assert(self.capture.id == .root);
+    assert(!self.text_selection.active());
+}
+
 pub fn reopen(self: *Window, kind: u8) void {
     assert(self.phase == .idle);
     assert(kind != kind_main);
@@ -869,15 +884,8 @@ pub fn reopen(self: *Window, kind: u8) void {
     self.focus_reveal = false;
     self.hover_len = 0;
     self.focus_len = 0;
-    self.press_len = 0;
-    self.press_over_start = 0;
-    self.press_clickable = 0;
-    self.scroll_drag = .root;
-    self.capture = Capture.none;
-    self.drag = Drag.idle;
-    self.text_selection = .none;
+    resetPointerGestures(self);
     self.touch.reset();
-    self.pointer = null;
     self.quit_requested = false;
     self.close_window_requested = false;
     self.window_open_count = 0;
@@ -932,14 +940,7 @@ pub noinline fn initInPlace(self: *Window, gpa: std.mem.Allocator, options: *con
     self.hover_len = 0;
     self.focus_len = 0;
     self.cursor = .default;
-    self.press_len = 0;
-    self.press_over_start = 0;
-    self.press_clickable = 0;
-    self.scroll_drag = .root;
-    self.capture = Capture.none;
-    self.drag = Drag.idle;
-    self.text_selection = .none;
-    self.pointer = null;
+    resetPointerGestures(self);
     self.phase = .idle;
     self.frame_in_flight = .init(false);
     self.awaiting_flip = false;

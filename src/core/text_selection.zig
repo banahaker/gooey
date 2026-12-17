@@ -315,7 +315,12 @@ fn gap(value: f32, low: f32, high: f32) f32 {
 
 /// What goes between two selected texts when they are copied: a newline when the second
 /// starts below the first, else a space unless either side already has whitespace there.
-pub fn separator(before: *const TextHit, before_text: []const u8, after: *const TextHit, after_text: []const u8) []const u8 {
+pub fn separator(
+    before: *const TextHit,
+    before_text: []const u8,
+    after: *const TextHit,
+    after_text: []const u8,
+) []const u8 {
     const before_bottom = before.bounds.y + before.bounds.height;
     if (after.bounds.y >= before_bottom - 0.5) return "\n";
     if (before_text.len > 0 and std.ascii.isWhitespace(before_text[before_text.len - 1])) return "";
@@ -465,32 +470,36 @@ test "a selection extends across texts in tree order and emit walks it in that o
     // Goal: ends compare by text index, then offset, and the pressed word stays whole.
     // Method: two texts; extend forward into the second, back before the word, and inside
     // it; then walk three texts as emit does with the ends reversed.
+    const text_1: ElementId = @fromBackingInt(@intCast(1));
+    const text_2: ElementId = @fromBackingInt(@intCast(2));
+    const text_3: ElementId = @fromBackingInt(@intCast(3));
+    const text_4: ElementId = @fromBackingInt(@intCast(4));
     var t: TestFrame = undefined;
     try t.init();
     defer t.frame.deinit(testing.allocator);
-    const first = try t.addText(@fromBackingInt(@intCast(1)), "one two", &.{});
-    const second = try t.addText(@fromBackingInt(@intCast(2)), "three four", &.{});
+    const first = try t.addText(text_1, "one two", &.{});
+    const second = try t.addText(text_2, "three four", &.{});
     var selection = TextSelection.none;
-    selection.anchor = .{ .id = @fromBackingInt(@intCast(1)), .offset = 4 };
+    selection.anchor = .{ .id = text_1, .offset = 4 };
     selection.head = selection.anchor;
     selection.origin = .{ .start = 4, .end = 7 };
     extend(&selection, &t.frame, first, second, .{ .start = 6, .end = 10 });
-    try testing.expectEqual(End{ .id = @fromBackingInt(@intCast(1)), .offset = 4 }, selection.anchor);
-    try testing.expectEqual(End{ .id = @fromBackingInt(@intCast(2)), .offset = 10 }, selection.head);
+    try testing.expectEqual(End{ .id = text_1, .offset = 4 }, selection.anchor);
+    try testing.expectEqual(End{ .id = text_2, .offset = 10 }, selection.head);
     extend(&selection, &t.frame, first, first, .{ .start = 0, .end = 3 });
-    try testing.expectEqual(End{ .id = @fromBackingInt(@intCast(1)), .offset = 7 }, selection.anchor);
-    try testing.expectEqual(End{ .id = @fromBackingInt(@intCast(1)), .offset = 0 }, selection.head);
+    try testing.expectEqual(End{ .id = text_1, .offset = 7 }, selection.anchor);
+    try testing.expectEqual(End{ .id = text_1, .offset = 0 }, selection.head);
     extend(&selection, &t.frame, first, first, .{ .start = 5, .end = 5 });
-    try testing.expectEqual(End{ .id = @fromBackingInt(@intCast(1)), .offset = 4 }, selection.anchor);
-    try testing.expectEqual(End{ .id = @fromBackingInt(@intCast(1)), .offset = 7 }, selection.head);
+    try testing.expectEqual(End{ .id = text_1, .offset = 4 }, selection.anchor);
+    try testing.expectEqual(End{ .id = text_1, .offset = 7 }, selection.head);
     try testing.expect(!selection.collapsed());
 
-    selection.anchor = .{ .id = @fromBackingInt(@intCast(2)), .offset = 6 };
-    selection.head = .{ .id = @fromBackingInt(@intCast(1)), .offset = 4 };
-    try testing.expectEqual(Range{ .start = 4, .end = 7 }, selection.emitRange(@fromBackingInt(@intCast(1)), 7).?);
-    try testing.expectEqual(Range{ .start = 0, .end = 5 }, selection.emitRange(@fromBackingInt(@intCast(3)), 5).?);
-    try testing.expectEqual(Range{ .start = 0, .end = 6 }, selection.emitRange(@fromBackingInt(@intCast(2)), 10).?);
-    try testing.expectEqual(@as(?Range, null), selection.emitRange(@fromBackingInt(@intCast(4)), 5));
+    selection.anchor = .{ .id = text_2, .offset = 6 };
+    selection.head = .{ .id = text_1, .offset = 4 };
+    try testing.expectEqual(Range{ .start = 4, .end = 7 }, selection.emitRange(text_1, 7).?);
+    try testing.expectEqual(Range{ .start = 0, .end = 5 }, selection.emitRange(text_3, 5).?);
+    try testing.expectEqual(Range{ .start = 0, .end = 6 }, selection.emitRange(text_2, 10).?);
+    try testing.expectEqual(@as(?Range, null), selection.emitRange(text_4, 5));
     try testing.expect(!selection.emit_open);
 
     const above = t.frame.text_hits[first];
