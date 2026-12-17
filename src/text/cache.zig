@@ -131,7 +131,11 @@ pub const GlyphCache = struct {
 
     const Self = @This();
 
-    const MAX_PROBE_LENGTH: usize = 64;
+    // Linear probing in a table at most half full (`hashSlotCount`): a probe always reaches
+    // an empty slot, so lookups and inserts walk until one, bounded by the table length.
+    // A fixed bound (formerly 64) is not enough at that load: clusters of 64+ slots are
+    // likely once a large cache fills up (about 1 in 10 for a 32 768-slot table at 49 %),
+    // and the insert then hit `unreachable`. See gooey-notes G-034 in the Piz repository.
     const slot_empty: u16 = 0;
     const RENDER_BUFFER_SIZE: u32 = limits.MAX_GLYPH_SIZE;
 
@@ -262,7 +266,7 @@ pub const GlyphCache = struct {
         const mask = hash_table.len - 1;
         var probe: usize = @as(usize, @truncate(key.hash())) & mask;
 
-        for (0..MAX_PROBE_LENGTH) |_| {
+        for (0..hash_table.len) |_| {
             const stored = hash_table[probe];
             if (stored == slot_empty) return null;
 
@@ -350,8 +354,10 @@ pub const GlyphCache = struct {
         const mask = hash_table.len - 1;
         var probe: usize = @as(usize, @truncate(key.hash())) & mask;
         self.hash_written = true;
+        // At most half full (asserted), so an empty slot exists.
+        assert(self.entry_count * 2 <= hash_table.len);
 
-        for (0..MAX_PROBE_LENGTH) |_| {
+        for (0..hash_table.len) |_| {
             if (hash_table[probe] == slot_empty) {
                 hash_table[probe] = entry_idx + 1;
                 return;
@@ -359,7 +365,7 @@ pub const GlyphCache = struct {
             probe = (probe + 1) & mask;
         }
 
-        unreachable;
+        unreachable; // the table has an empty slot (load <= 1/2)
     }
 
     const Rendered = struct {
@@ -658,4 +664,46 @@ test "GlyphKey wyhash distribution — printable ASCII × subpixel variants" {
     try testing.expect(collision_rate < 0.05);
 
     try testing.expectEqual(@as(u32, 95) * @as(u32, SUBPIXEL_VARIANTS_X), total_keys);
+}
+
+test "hash table: inserts and finds keys whose probe cluster is longer than 64 slots" {
+    // Regression: a fixed 64-slot probe bound hit `unreachable` once a cluster grew past
+    // it, which happens in practice at the table's legal load (half full).
+    const testing = std.testing;
+    const glyph_count_max: u32 = 128;
+    var entries: [glyph_count_max]GlyphEntry = undefined;
+    var table: [GlyphCache.hashSlotCount(glyph_count_max)]u16 = @splat(0);
+    var cache: GlyphCache = undefined;
+    cache.entries = &entries;
+    cache.hash_table = &table;
+    cache.entry_count = 0;
+    cache.entry_high_water = 0;
+    cache.hash_written = false;
+
+    // Every key starts probing at slot 0: the worst cluster possible.
+    const mask = table.len - 1;
+    const font_ptr: usize = 0x7FFF_0000_1000;
+    var keys: [100]GlyphKey = undefined;
+    var found: usize = 0;
+    var glyph_id: u32 = 0;
+    while (found < keys.len) : (glyph_id += 1) {
+        assert(glyph_id <= std.math.maxInt(u16));
+        const key = GlyphKey.initWithFontPtr(font_ptr, @intCast(glyph_id), 14.0, 2.0, 0, 0);
+        if ((@as(usize, @truncate(key.hash())) & mask) != 0) continue;
+        keys[found] = key;
+        found += 1;
+    }
+    try testing.expect(keys.len > 64);
+
+    for (keys, 0..) |key, i| {
+        const idx: u16 = @intCast(i);
+        entries[idx] = .{ .key = key, .glyph = undefined, .shelf = 0, .generation = 0, .valid = true, .frame_verified = 0 };
+        cache.entry_high_water += 1;
+        cache.entry_count += 1;
+        cache.insertIntoHashTable(key, idx);
+    }
+    for (keys, 0..) |key, i| {
+        const entry = cache.findEntry(key) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(&entries[i], entry);
+    }
 }
