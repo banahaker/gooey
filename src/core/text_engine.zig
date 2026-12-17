@@ -13,6 +13,7 @@ const Point = @import("router.zig").Point;
 const wheelOffset = @import("window.zig").wheelOffset;
 const text_mod = @import("../text/mod.zig");
 const actions_mod = @import("actions.zig");
+const text_wrap = @import("text_wrap.zig");
 
 const assert = std.debug.assert;
 
@@ -117,12 +118,39 @@ const Range = struct { start: u32, end: u32 };
 
 const ColumnHit = struct { caret: u32, char_at: u32 };
 
+/// `line_start` and `line_end` bound the visual row under the pointer. `upstream` says the
+/// caret sits at the end of that row on a soft break, not at the start of the next row.
 const PointerHit = struct {
     caret: u32,
     char_at: u32,
     line_start: u32,
     line_end: u32,
     in_gutter: bool,
+    upstream: bool,
+};
+
+/// An area's soft-wrap state. `width` is the text width rows wrap to, or 0 when rows break
+/// only at newlines. Edits widen the dirty byte range, in current text coordinates, and the
+/// next build rewraps the paragraphs it touches.
+const RowWrap = struct {
+    width: f32,
+    point_size: f32,
+    dirty: bool,
+    dirty_start: u32,
+    dirty_end: u32,
+
+    const unwrapped: RowWrap = .{
+        .width = 0,
+        .point_size = 0,
+        .dirty = false,
+        .dirty_start = 0,
+        .dirty_end = 0,
+    };
+};
+
+pub const WrapOptions = struct {
+    width: f32,
+    point_size: f32,
 };
 
 const PendingPress = struct {
@@ -177,6 +205,12 @@ pub fn Engine(comptime kind: Kind) type {
         pointer: PointerState,
         indent: Indent,
         view: View,
+        /// Area only: one row mark per byte position, `bytes.len + 1` long; see text_wrap.
+        /// Other kinds keep it empty, and their rows are their lines.
+        row_marks: []u8,
+        row_wrap: RowWrap,
+        /// The caret at a soft break shows at the end of the row above, as after End.
+        caret_upstream: bool,
 
         pub const View = EngineView;
         pub const caret_width: f32 = caret_width_px;
@@ -198,6 +232,14 @@ pub fn Engine(comptime kind: Kind) type {
             self.scroll_y = 0;
             self.pointer = .idle;
             self.indent = .{ .size = 4, .hard_tabs = false };
+            self.row_wrap = .unwrapped;
+            self.caret_upstream = false;
+            if (comptime kind == .area) {
+                assert(self.row_marks.len == self.bytes.len + 1);
+                text_wrap.marksReset(self.row_marks, "");
+            } else {
+                assert(self.row_marks.len == 0);
+            }
             self.view = .{
                 .id = .root,
                 .focused = false,
@@ -280,8 +322,14 @@ pub fn Engine(comptime kind: Kind) type {
             self.revision +%= 1;
             self.cursor = self.len;
             self.anchor = self.len;
+            self.caret_upstream = false;
             self.preedit_len = 0;
             self.history.clear();
+            if (comptime kind == .area) {
+                text_wrap.marksReset(self.row_marks, self.text());
+                self.row_wrap.dirty = false;
+                self.markRowsDirty(0, self.len);
+            }
             self.caret_moved = true;
             self.follow_caret = true;
             self.invalidatePointer();
@@ -327,6 +375,8 @@ pub fn Engine(comptime kind: Kind) type {
                 self.revision +%= 1;
                 self.cursor = @min(self.cursor, self.len);
                 self.anchor = @min(self.anchor, self.len);
+                self.caret_upstream = false;
+                if (comptime kind == .area) self.truncateRows();
                 self.preedit_len = 0;
                 self.history.clear();
                 self.invalidatePointer();
@@ -413,7 +463,9 @@ pub fn Engine(comptime kind: Kind) type {
                 std.mem.copyForwards(u8, tail_target, tail_source);
             }
             @memcpy(self.bytes[start..target], value);
+            if (comptime kind == .area) self.spliceRows(start, end, value);
             self.len = target + tail_len;
+            self.caret_upstream = false;
             self.revision +%= 1;
             self.caret_moved = true;
             self.follow_caret = true;
@@ -483,6 +535,7 @@ pub fn Engine(comptime kind: Kind) type {
             assert(target <= self.len);
             self.cursor = target;
             if (!extend) self.anchor = target;
+            self.caret_upstream = false;
             self.history.seal();
             self.caret_moved = true;
             self.follow_caret = true;
@@ -524,6 +577,11 @@ pub fn Engine(comptime kind: Kind) type {
                     if (kind == .input) return false;
                     self.moveLine(motion == .down, extend);
                 },
+                .line_end => {
+                    const target = self.motionTarget(motion);
+                    self.moveTo(target, extend);
+                    if (comptime kind != .input) self.caret_upstream = self.isSoftRowStart(target);
+                },
                 else => self.moveTo(self.motionTarget(motion), extend),
             }
             assert(self.cursor <= self.len);
@@ -544,8 +602,8 @@ pub fn Engine(comptime kind: Kind) type {
                 .forward => if (at < self.len) nextBoundary(bytes, at) else self.len,
                 .word_backward => previousWord(bytes, at),
                 .word_forward => nextWord(bytes, at),
-                .line_start => self.lineStart(at),
-                .line_end => self.lineEnd(at),
+                .line_start => if (kind == .input) 0 else self.rowStart(self.caretRowIndex()),
+                .line_end => if (kind == .input) self.len else self.rowEnd(self.caretRowIndex()),
                 .text_start => 0,
                 .text_end => self.len,
                 .up, .down => unreachable,
@@ -577,24 +635,203 @@ pub fn Engine(comptime kind: Kind) type {
             self.insert(spaces[0..self.indent.size]);
         }
 
+        /// Move to the same byte column of the visual row above or below, keeping the column
+        /// across rows that are too short for it.
         fn moveLine(self: *Self, down: bool, extend: bool) void {
-            const start = self.lineStart(self.cursor);
+            comptime assert(kind != .input);
+            const probe = self.caretRowIndex();
+            const start = self.rowStart(probe);
             const column = self.preferred_column orelse self.cursor - start;
-            const target_start = if (down) blk: {
-                const end = self.lineEnd(self.cursor);
-                if (end == self.len) return;
-                break :blk end + 1;
-            } else blk: {
+            const target_start = if (down)
+                self.rowAfter(probe) orelse return
+            else blk: {
                 if (start == 0) return;
-                break :blk self.lineStart(start - 1);
+                break :blk self.rowStart(start - 1);
             };
-            const target_end = self.lineEnd(target_start);
+            const target_end = self.rowEnd(target_start);
             var target = target_start + @min(column, target_end - target_start);
             while (target > target_start and target < self.len and
                 isContinuation(self.bytes[target])) target -= 1;
             self.moveTo(target, extend);
             self.preferred_column = column;
+            self.caret_upstream = target == target_end and self.isSoftRowStart(target);
             assert(target <= self.len);
+            assert(target >= target_start);
+        }
+
+        /// The start of the visual row holding `index`; a soft break starts the next row.
+        /// Rows are lines in an editor and in an area that does not wrap.
+        pub fn rowStart(self: *const Self, index: u32) u32 {
+            comptime assert(kind != .input);
+            assert(index <= self.len);
+            if (comptime kind == .area) return text_wrap.rowStart(self.row_marks, index);
+            return self.lineStart(index);
+        }
+
+        /// The end of the visual row holding `index`: its newline, soft break, or `len`.
+        pub fn rowEnd(self: *const Self, index: u32) u32 {
+            comptime assert(kind != .input);
+            assert(index <= self.len);
+            if (comptime kind == .area) return text_wrap.rowEnd(self.text(), self.row_marks, index);
+            return self.lineEnd(index);
+        }
+
+        /// The start of the visual row after the one holding `index`, or null on the last.
+        pub fn rowAfter(self: *const Self, index: u32) ?u32 {
+            comptime assert(kind != .input);
+            assert(index <= self.len);
+            if (comptime kind == .area) return text_wrap.rowNext(self.row_marks, self.len, index);
+            const end = self.lineEnd(index);
+            if (end == self.len) return null;
+            return end + 1;
+        }
+
+        pub fn rowOf(self: *const Self, index: u32) u32 {
+            comptime assert(kind != .input);
+            assert(index <= self.len);
+            if (comptime kind == .area) return text_wrap.rowOf(self.row_marks, index);
+            return self.lineOf(index);
+        }
+
+        pub fn rowCount(self: *const Self) u32 {
+            comptime assert(kind != .input);
+            if (comptime kind == .area) return text_wrap.rowCount(self.row_marks, self.len);
+            return self.lineOf(self.len) + 1;
+        }
+
+        /// The start of visual row `row`, or of the last row when `row` is past it.
+        pub fn rowStartAt(self: *const Self, row: u32) u32 {
+            comptime assert(kind != .input);
+            if (comptime kind == .area) {
+                return text_wrap.rowStartAt(self.row_marks, self.len, row);
+            }
+            var start: u32 = 0;
+            var line: u32 = 0;
+            while (line < row) : (line += 1) {
+                const end = self.lineEnd(start);
+                if (end == self.len) break;
+                start = end + 1;
+            }
+            assert(start <= self.len);
+            assert(start == self.lineStart(start));
+            return start;
+        }
+
+        fn isSoftRowStart(self: *const Self, index: u32) bool {
+            comptime assert(kind != .input);
+            assert(index <= self.len);
+            if (comptime kind != .area) return false;
+            return text_wrap.isSoftBreak(self.row_marks, self.len, index);
+        }
+
+        /// A byte index on the caret's visual row: the caret's own index, or the byte before
+        /// it when an upstream caret shows at the end of the row above its soft break.
+        pub fn caretRowIndex(self: *const Self) u32 {
+            comptime assert(kind != .input);
+            const index = self.preeditRange().start;
+            assert(index <= self.len);
+            if (!self.caret_upstream or self.preedit_len > 0) return index;
+            if (index == 0 or !self.isSoftRowStart(index)) return index;
+            return index - 1;
+        }
+
+        pub fn caretRow(self: *const Self) u32 {
+            comptime assert(kind != .input);
+            return self.rowOf(self.caretRowIndex());
+        }
+
+        /// Area only: wrap rows to `width` points of text, or break only at newlines when
+        /// `width` is 0. Call once per build, before pointer resolution and painting.
+        pub fn wrapRows(self: *Self, cx: *Cx, width: f32) void {
+            comptime assert(kind == .area);
+            const window = cx_mod.windowOf(cx);
+            assert(window.phase == .build);
+            self.wrapRowsWith(window.resources.text_system, .{
+                .width = width,
+                .point_size = cx.fontMetrics().point_size,
+            });
+        }
+
+        fn wrapRowsWith(self: *Self, text_system: anytype, options: WrapOptions) void {
+            comptime assert(kind == .area);
+            assert(std.math.isFinite(options.width));
+            assert(options.width >= 0);
+            assert(options.point_size > 0);
+            const wrap = &self.row_wrap;
+            if (options.width != wrap.width or options.point_size != wrap.point_size) {
+                wrap.width = options.width;
+                wrap.point_size = options.point_size;
+                text_wrap.marksReset(self.row_marks, self.text());
+                self.markRowsDirty(0, self.len);
+            }
+            if (!wrap.dirty) return;
+            assert(wrap.dirty_start <= wrap.dirty_end);
+            assert(wrap.dirty_end <= self.len);
+            wrap.dirty = false;
+            if (wrap.width == 0) return;
+            text_wrap.wrapParagraphs(text_system, self.text(), self.row_marks, wrap.width, .{
+                .from = wrap.dirty_start,
+                .through = wrap.dirty_end,
+            });
+        }
+
+        fn markRowsDirty(self: *Self, from: u32, through: u32) void {
+            comptime assert(kind == .area);
+            assert(from <= through);
+            assert(through <= self.len);
+            const wrap = &self.row_wrap;
+            if (wrap.dirty) {
+                wrap.dirty_start = @min(wrap.dirty_start, from);
+                wrap.dirty_end = @max(wrap.dirty_end, through);
+            } else {
+                wrap.dirty = true;
+                wrap.dirty_start = from;
+                wrap.dirty_end = through;
+            }
+            assert(wrap.dirty_end <= self.len);
+        }
+
+        /// Move the row marks with a splice of the text that is still `self.len` long, and
+        /// map the dirty range into the spliced text's coordinates.
+        fn spliceRows(self: *Self, start: u32, end: u32, value: []const u8) void {
+            comptime assert(kind == .area);
+            assert(start <= end);
+            assert(end <= self.len);
+            text_wrap.marksSplice(self.row_marks, .{
+                .len_before = self.len,
+                .start = start,
+                .end = end,
+            }, value);
+            const inserted_end = start + @as(u32, @intCast(value.len));
+            const wrap = &self.row_wrap;
+            if (wrap.dirty) {
+                const dirty_end = if (wrap.dirty_end <= start)
+                    wrap.dirty_end
+                else if (wrap.dirty_end >= end)
+                    wrap.dirty_end - (end - start) + inserted_end - start
+                else
+                    inserted_end;
+                const dirty_start = @min(wrap.dirty_start, start);
+                wrap.dirty_start = dirty_start;
+                wrap.dirty_end = @max(dirty_end, inserted_end);
+            } else {
+                wrap.dirty = true;
+                wrap.dirty_start = start;
+                wrap.dirty_end = inserted_end;
+            }
+            assert(wrap.dirty_start <= wrap.dirty_end);
+        }
+
+        /// The text was cut to its first `self.len` bytes in place: marks up to `len` still
+        /// hold, but the last paragraph may wrap differently.
+        fn truncateRows(self: *Self) void {
+            comptime assert(kind == .area);
+            const wrap = &self.row_wrap;
+            if (wrap.dirty) {
+                wrap.dirty_start = @min(wrap.dirty_start, self.len);
+                wrap.dirty_end = @min(wrap.dirty_end, self.len);
+            }
+            self.markRowsDirty(self.len, self.len);
         }
 
         pub fn lineStart(self: *const Self, index: u32) u32 {
@@ -618,23 +855,24 @@ pub fn Engine(comptime kind: Kind) type {
             return @intCast(std.mem.count(u8, self.bytes[0..index], "\n"));
         }
 
-        pub fn displayLineCount(self: *const Self) u32 {
+        /// The rows painted: every visual row, less the rows a composition's replaced range
+        /// spans, since the composition paints on the row where it starts.
+        pub fn displayRowCount(self: *const Self) u32 {
             comptime assert(kind != .input);
             const range = self.preeditRange();
-            const text_bytes = self.text();
-            const lines = std.mem.count(u8, text_bytes, "\n") + 1;
-            const removed = std.mem.count(u8, text_bytes[range.start..range.end], "\n");
-            assert(removed < lines);
-            assert(lines <= text_bytes.len + 1);
-            return @intCast(lines - removed);
+            const rows = self.rowCount();
+            const removed = self.rowOf(range.end) - self.rowOf(range.start);
+            assert(removed < rows);
+            assert(rows <= self.len + 1);
+            return rows - removed;
         }
 
         fn scrollMax(self: *const Self, line_height: f32, viewport_height: f32) f32 {
             comptime assert(kind != .input);
             assert(line_height > 0);
             assert(viewport_height > 0);
-            const lines: f32 = @floatFromInt(self.displayLineCount());
-            return @max(0, lines * line_height - viewport_height);
+            const rows: f32 = @floatFromInt(self.displayRowCount());
+            return @max(0, rows * line_height - viewport_height);
         }
 
         pub fn follow(self: *Self, line_height: f32, viewport_height: f32) void {
@@ -644,7 +882,7 @@ pub fn Engine(comptime kind: Kind) type {
             const scroll_max = self.scrollMax(line_height, viewport_height);
             const autoscrolling = self.pointer.active and self.pointer.autoscroll_ns != 0;
             if (self.caret_moved and !autoscrolling) {
-                const row: f32 = @floatFromInt(self.lineOf(self.preeditRange().start));
+                const row: f32 = @floatFromInt(self.caretRow());
                 const top = row * line_height;
                 if (top < self.scroll_y) self.scroll_y = top;
                 if (top + line_height > self.scroll_y + viewport_height) {
@@ -863,6 +1101,7 @@ pub fn Engine(comptime kind: Kind) type {
             self.pointer.origin_start = base.start;
             self.pointer.origin_end = base.end;
             self.applyRange(base, hit_range, hit.caret, mode);
+            self.caret_upstream = hit.upstream and self.cursor == hit.caret;
             if (comptime kind == .input) self.follow_caret = false;
             assert(self.cursor <= self.len);
             assert(self.anchor <= self.len);
@@ -887,6 +1126,7 @@ pub fn Engine(comptime kind: Kind) type {
                 .end = self.pointer.origin_end,
             };
             self.applyRange(base, hit_range, hit.caret, mode);
+            self.caret_upstream = hit.upstream and self.cursor == hit.caret;
             if (comptime kind == .input) self.follow_caret = false;
             assert(self.cursor <= self.len);
             assert(self.anchor <= self.len);
@@ -1010,12 +1250,13 @@ pub fn Engine(comptime kind: Kind) type {
                     .caret = 0,
                     .char_at = 0,
                     .line_start = 0,
-                    .line_end = self.lineEnd(0),
+                    .line_end = self.rowEnd(0),
                     .in_gutter = false,
+                    .upstream = false,
                 };
             }
             if (clamp_edges and point.y >= text_bottom and self.scroll_y >= scroll_max) {
-                const start = self.lineStart(self.len);
+                const start = self.rowStart(self.len);
                 const char_at = if (start < self.len)
                     previousBoundary(self.text(), self.len)
                 else
@@ -1026,6 +1267,7 @@ pub fn Engine(comptime kind: Kind) type {
                     .line_start = start,
                     .line_end = self.len,
                     .in_gutter = false,
+                    .upstream = false,
                 };
             }
             const row = self.rowAt(
@@ -1036,17 +1278,19 @@ pub fn Engine(comptime kind: Kind) type {
                 origin,
                 clamp_edges,
             );
-            const start = self.lineAtRow(row);
-            const end = self.lineEnd(start);
+            const start = self.rowStartAt(row);
+            const end = self.rowEnd(start);
             const in_gutter = kind == .editor and point.x - bounds.x < origin.gutter_end;
             const x = point.x - bounds.x - origin.text_x;
             const column = hitColumn(text_system, self.bytes[start..end], x);
+            const caret = start + column.caret;
             return .{
-                .caret = start + column.caret,
+                .caret = caret,
                 .char_at = start + column.char_at,
                 .line_start = start,
                 .line_end = end,
                 .in_gutter = in_gutter,
+                .upstream = caret == end and end > start and self.isSoftRowStart(end),
             };
         }
 
@@ -1072,6 +1316,7 @@ pub fn Engine(comptime kind: Kind) type {
                     .line_start = 0,
                     .line_end = self.len,
                     .in_gutter = false,
+                    .upstream = false,
                 };
             }
             if (clamp_edges and point.x >= text_right and self.scroll_x >= scroll_max) {
@@ -1082,6 +1327,7 @@ pub fn Engine(comptime kind: Kind) type {
                     .line_start = 0,
                     .line_end = self.len,
                     .in_gutter = false,
+                    .upstream = false,
                 };
             }
             const local_x = std.math.clamp(point.x - text_left, 0, viewport_width);
@@ -1095,6 +1341,7 @@ pub fn Engine(comptime kind: Kind) type {
                 .line_start = 0,
                 .line_end = self.len,
                 .in_gutter = false,
+                .upstream = false,
             };
         }
 
@@ -1128,27 +1375,16 @@ pub fn Engine(comptime kind: Kind) type {
             return if (y > 0) @intFromFloat(y / line_height) else 0;
         }
 
-        fn lineAtRow(self: *const Self, row: u32) u32 {
-            comptime assert(kind != .input);
-            var start: u32 = 0;
-            var line: u32 = 0;
-            while (line < row) : (line += 1) {
-                const end = self.lineEnd(start);
-                if (end == self.len) break;
-                start = end + 1;
-            }
-            assert(start <= self.len);
-            assert(start == self.lineStart(start));
-            return start;
-        }
-
         fn selectionRangeFor(self: *const Self, mode: SelectionMode, hit: PointerHit) Range {
             assert(hit.line_start <= hit.line_end);
             assert(hit.line_end <= self.len);
+            // Words and lines are logical: a double click selects a whole word that wraps,
+            // and a triple click selects the paragraph, as on macOS.
+            const line_start = self.lineStart(hit.line_start);
             return switch (mode) {
                 .char => .{ .start = hit.caret, .end = hit.caret },
-                .word => wordRange(self.text(), hit.line_start, hit.line_end, hit.char_at),
-                .line => self.lineRange(hit.line_start),
+                .word => wordRange(self.text(), line_start, self.lineEnd(line_start), hit.char_at),
+                .line => self.lineRange(line_start),
             };
         }
 
@@ -1371,9 +1607,7 @@ fn modeOf(click_count: u32, in_gutter: bool) SelectionMode {
     return .char;
 }
 
-fn isLineSpace(byte: u8) bool {
-    return byte == ' ' or byte == '\t' or byte == '\r';
-}
+const isLineSpace = text_wrap.isLineSpace;
 
 fn wordRange(bytes: []const u8, line_start: u32, line_end: u32, char_at: u32) Range {
     assert(line_start <= line_end);
@@ -1424,12 +1658,7 @@ pub fn hitColumn(text_system: anytype, line: []const u8, x: f32) ColumnHit {
     return .{ .caret = caret, .char_at = low };
 }
 
-pub fn measureWidth(text_system: anytype, value: []const u8) f32 {
-    if (value.len == 0) return 0;
-    return text_system.measureText(.app, value, .regular) catch |err| {
-        std.debug.panic("text measurement failed: {s}", .{@errorName(err)});
-    };
-}
+pub const measureWidth = text_wrap.measureWidth;
 
 fn oneCodepoint(value: []const u8) bool {
     if (value.len == 0) return false;
@@ -1551,6 +1780,8 @@ pub fn Pool(comptime kind: Kind) type {
         history_bytes: []u8,
         preedit_bytes: []u8,
         edits: []history_mod.Edit,
+        /// Area only: `bytes_max + 1` row marks per slot; empty for other kinds.
+        row_mark_bytes: []u8,
         bytes_max: u32,
         undo_depth_max: u32,
         preedit_bytes_max: u32,
@@ -1582,6 +1813,9 @@ pub fn Pool(comptime kind: Kind) type {
             errdefer gpa.free(self.preedit_bytes);
             const edit_count = @as(usize, capacity.count) * capacity.undo_depth_max;
             self.edits = try gpa.alloc(history_mod.Edit, edit_count);
+            errdefer gpa.free(self.edits);
+            const marks_total = if (kind == .area) bytes_total + capacity.count else 0;
+            self.row_mark_bytes = try gpa.alloc(u8, marks_total);
             self.bytes_max = capacity.bytes_max;
             self.undo_depth_max = capacity.undo_depth_max;
             self.preedit_bytes_max = capacity.preedit_bytes_max;
@@ -1589,6 +1823,7 @@ pub fn Pool(comptime kind: Kind) type {
 
         pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
             assert(self.bytes_max > 0);
+            gpa.free(self.row_mark_bytes);
             gpa.free(self.edits);
             gpa.free(self.preedit_bytes);
             gpa.free(self.history_bytes);
@@ -1630,6 +1865,10 @@ pub fn Pool(comptime kind: Kind) type {
                 self.edits[edits_start..][0..self.undo_depth_max],
                 self.history_bytes[bytes_start..][0..self.bytes_max],
             );
+            engine.row_marks = if (kind == .area)
+                self.row_mark_bytes[bytes_start + slot ..][0 .. self.bytes_max + 1]
+            else
+                &.{};
             engine.reset();
             init(engine);
             return .{ .slot = slot, .generation = self.slab.generations[slot] };
@@ -1658,10 +1897,12 @@ fn TestOf(comptime kind: Kind) type {
         clipboard_bytes: [size]u8,
         clipboard: Clipboard,
         preedit: [16]u8,
+        row_marks: [if (kind == .area) size + 1 else 0]u8,
 
         fn init(self: *@This()) void {
             self.engine.bytes = &self.bytes;
             self.engine.preedit = &self.preedit;
+            self.engine.row_marks = &self.row_marks;
             self.engine.history = History.init(&self.edits, &self.history_bytes);
             self.engine.reset();
             self.clipboard = Clipboard.init(&self.clipboard_bytes);
@@ -2118,7 +2359,7 @@ test "the wheel scrolls an area the way it scrolls a scroll box" {
 
 test "a click finds the nearest codepoint boundary and containing codepoint" {
     const Fake = struct {
-        fn measureText(_: @This(), _: anytype, value: []const u8, _: anytype) !f32 {
+        pub fn measureText(_: @This(), _: anytype, value: []const u8, _: anytype) !f32 {
             const count = std.unicode.utf8CountCodepoints(value) catch unreachable;
             return @floatFromInt(count * 10);
         }
@@ -2215,7 +2456,7 @@ test "nextScrollX keeps one em of margin at both edges and clamps narrow viewpor
 // must use the painted widths, or the caret leaves the viewport and clicks land early.
 test "an input scales horizontal scroll and hits by its font scale" {
     const Fake = struct {
-        fn measureText(_: @This(), _: anytype, value: []const u8, _: anytype) !f32 {
+        pub fn measureText(_: @This(), _: anytype, value: []const u8, _: anytype) !f32 {
             const count = std.unicode.utf8CountCodepoints(value) catch unreachable;
             return @floatFromInt(count * 10);
         }
@@ -2228,6 +2469,7 @@ test "an input scales horizontal scroll and hits by its font scale" {
     var engine: InputEngine = undefined;
     engine.bytes = &bytes;
     engine.preedit = &preedit;
+    engine.row_marks = &.{};
     engine.history = History.init(&edits, &history_bytes);
     engine.reset();
     try std.testing.expectEqual(@as(f32, 1), engine.view.font_scale);
@@ -2253,7 +2495,7 @@ test "an input scales horizontal scroll and hits by its font scale" {
 
 test "an input scrolls for caret moves, Home/End, shrinking text, preedit, and survives blur" {
     const Fake = struct {
-        fn measureText(_: @This(), _: anytype, value: []const u8, _: anytype) !f32 {
+        pub fn measureText(_: @This(), _: anytype, value: []const u8, _: anytype) !f32 {
             const count = std.unicode.utf8CountCodepoints(value) catch unreachable;
             return @floatFromInt(count * 10);
         }
@@ -2267,6 +2509,7 @@ test "an input scrolls for caret moves, Home/End, shrinking text, preedit, and s
     var engine: InputEngine = undefined;
     engine.bytes = &bytes;
     engine.preedit = &preedit;
+    engine.row_marks = &.{};
     engine.history = History.init(&edits, &history_bytes);
     engine.reset();
 

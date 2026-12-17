@@ -1204,11 +1204,13 @@ const KeyFixture = struct {
     preedit: [64]u8,
     edits: [64]gooey.internals.text_history.Edit,
     history_bytes: [key_bytes_max]u8,
+    row_marks: [key_bytes_max + 1]u8,
     action_ids: [7]u64,
 
     fn init(self: *KeyFixture) void {
         self.engine.bytes = &self.bytes;
         self.engine.preedit = &self.preedit;
+        self.engine.row_marks = &self.row_marks;
         self.engine.history = text_engine_mod.History.init(&self.edits, &self.history_bytes);
         self.engine.reset();
         self.engine.insert("the quick brown fox jumps over the lazy dog\nsecond line here");

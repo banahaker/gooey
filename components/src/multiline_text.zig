@@ -14,9 +14,19 @@ pub const TextArea = struct {
     bind: *[]const u8,
     placeholder: []const u8 = "",
     width: ?f32 = 300,
+    /// Visible rows, or the fewest visible rows when `rows_max` is set.
     rows: u16 = 4,
+    /// Grow with the content from `rows` up to this many rows, then scroll, as a chat
+    /// composer does. Null keeps the area at `rows`.
+    rows_max: ?u16 = null,
+    /// `.words` wraps long lines at spaces and between CJK characters, breaking a word that
+    /// is wider than the area between characters. `.none` breaks rows only at newlines and
+    /// clips long lines.
+    wrap: Wrap = .none,
     padding: f32 = 8,
     border_width: f32 = 1,
+
+    pub const Wrap = enum { none, words };
 
     const scrollbar_width: f32 = 8;
 
@@ -24,6 +34,7 @@ pub const TextArea = struct {
         assert(self.key.len > 0);
         assert(self.rows > 0);
         if (self.width) |width| assert(width > 0);
+        if (self.rows_max) |rows_max| assert(rows_max >= self.rows);
         const theme = cx.theme();
         const key = Key{ .name = self.key };
         const id = cx.id(key);
@@ -34,7 +45,8 @@ pub const TextArea = struct {
         text_field.set_view(&engine.view, theme, id, self.placeholder);
         const inset = self.padding + self.border_width;
         const line_height = cx.fontMetrics().line_height;
-        const viewport_height = line_height * @as(f32, @floatFromInt(self.rows));
+        engine.wrapRows(cx, self.wrapWidth(cx, id, inset));
+        const viewport_height = line_height * @as(f32, @floatFromInt(self.viewportRows(engine)));
         engine.resolvePointer(cx, .{
             .text_x = inset,
             .text_y = inset,
@@ -78,6 +90,31 @@ pub const TextArea = struct {
         }));
     }
 
+    /// The width rows wrap to: the text box less the scrollbar, which stays reserved so
+    /// rows do not reflow when it appears. A filling area wraps to last frame's width and
+    /// asks for another frame until it has one.
+    fn wrapWidth(self: *const TextArea, cx: *Cx, id: gooey.ElementId, inset: f32) f32 {
+        assert(inset >= 0);
+        if (self.wrap == .none) return 0;
+        const outer = self.width orelse if (cx.bounds(id)) |bounds| bounds.width else {
+            cx.requestRenderAfter(0);
+            return 0;
+        };
+        assert(std.math.isFinite(outer));
+        const text_width = outer - inset * 2 - scrollbar_width;
+        return @max(1, text_width);
+    }
+
+    fn viewportRows(self: *const TextArea, engine: *const AreaEngine) u16 {
+        const rows_max = self.rows_max orelse return self.rows;
+        assert(rows_max >= self.rows);
+        const content = engine.displayRowCount();
+        const rows: u16 = @intCast(std.math.clamp(content, self.rows, rows_max));
+        assert(rows >= self.rows);
+        assert(rows <= rows_max);
+        return rows;
+    }
+
     fn initEngine(engine: *AreaEngine) void {
         assert(engine.len == 0);
     }
@@ -103,30 +140,36 @@ pub const TextArea = struct {
         paintScrollbar(engine, painter);
     }
 
+    /// Paint the visible rows only. A composition paints on the row where its replaced range
+    /// starts, and the rows that range spans collapse into that row.
     fn paintLines(engine: anytype, painter: *ui.Painter, size: u16) void {
         const bounds = painter.bounds;
         const line_height = painter.fontMetrics().line_height;
-        var start: u32 = 0;
-        var top = bounds.y - engine.scroll_y;
-        var line_count: u32 = 0;
+        assert(line_height > 0);
         const range = engine.preeditRange();
-        while (line_count <= engine.len) : (line_count += 1) {
-            if (top > bounds.y + bounds.height) break;
-            var end = engine.lineEnd(start);
-            const marked = engine.preedit_len > 0 and start <= range.start and range.start <= end;
-            if (marked and range.end > end) end = engine.lineEnd(range.end);
-            if (top + line_height >= bounds.y) {
-                if (marked) {
-                    paintMarkedLine(engine, painter, size, .{ .start = start, .end = end }, top);
-                } else {
-                    paintLine(engine, painter, size, start, end, top);
-                }
+        const marked_row = engine.rowOf(range.start);
+        const collapsed = engine.rowOf(range.end) - marked_row;
+        const display_count = engine.displayRowCount();
+        const first: u32 = @intFromFloat(@floor(@max(0, engine.scroll_y) / line_height));
+        const visible: u32 = @intFromFloat(@ceil(bounds.height / line_height) + 1);
+        const display_end = @min(display_count, first + visible);
+        var row = if (first > marked_row) first + collapsed else first;
+        var start = engine.rowStartAt(row);
+        var display = first;
+        while (display < display_end) : (display += 1) {
+            const top = bounds.y + @as(f32, @floatFromInt(display)) * line_height - engine.scroll_y;
+            const marked = engine.preedit_len > 0 and row == marked_row;
+            const last = if (marked) range.end else start;
+            const end = engine.rowEnd(last);
+            if (marked) {
+                paintMarkedLine(engine, painter, size, .{ .start = start, .end = end }, top);
+            } else {
+                paintLine(engine, painter, size, start, end, top);
             }
-            if (end == engine.len) break;
-            start = end + 1;
-            top += line_height;
+            start = engine.rowAfter(last) orelse break;
+            row += if (marked) collapsed + 1 else 1;
         }
-        assert(line_count <= engine.len);
+        assert(display <= display_count);
     }
 
     fn paintLine(
@@ -191,11 +234,16 @@ pub const TextArea = struct {
         const line_height = painter.fontMetrics().line_height;
         const style = ui.PaintText{ .size = size, .color = engine.view.caret_color };
         const cursor = engine.preeditRange().start;
-        const start = engine.lineStart(cursor);
-        const row: f32 = @floatFromInt(engine.lineOf(cursor));
+        const start = engine.rowStart(engine.caretRowIndex());
+        const row: f32 = @floatFromInt(engine.caretRow());
         const prefix = engine.text()[start..cursor];
+        var offset = painter.measureText(prefix, style);
+        // Spaces hang past a wrapped row's edge; keep the caret after them in view.
+        if (engine.row_wrap.width > 0) {
+            offset = @min(offset, @max(0, painter.bounds.width - AreaEngine.caret_width));
+        }
         const caret = ui.Rect{
-            .x = painter.bounds.x + painter.measureText(prefix, style),
+            .x = painter.bounds.x + offset,
             .y = painter.bounds.y + row * line_height - engine.scroll_y,
             .width = 1.5,
             .height = line_height,
@@ -222,8 +270,8 @@ pub const TextArea = struct {
     fn paintScrollbar(engine: anytype, painter: *ui.Painter) void {
         const bounds = painter.bounds;
         const line_height = painter.fontMetrics().line_height;
-        const lines: f32 = @floatFromInt(engine.displayLineCount());
-        const content_height = lines * line_height;
+        const rows: f32 = @floatFromInt(engine.displayRowCount());
+        const content_height = rows * line_height;
         if (content_height <= bounds.height) return;
         const track = ui.Rect{
             .x = bounds.x + bounds.width - scrollbar_width,
@@ -405,7 +453,7 @@ pub const CodeEditor = struct {
         const size: u16 = @intFromFloat(metrics.point_size);
         painter.pushClip(bounds);
         defer painter.popClip();
-        const line_count = engine.displayLineCount();
+        const line_count = engine.displayRowCount();
         const caret_line = engine.lineOf(engine.preeditRange().start);
         const first: u32 = @intFromFloat(engine.scroll_y / line_height);
         const visible: u32 = @intFromFloat(@ceil(bounds.height / line_height) + 1);
