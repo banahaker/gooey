@@ -1042,6 +1042,30 @@ such as whether a `Select`'s menu or a `ContextMenu` is open and a
 `Tooltip`'s hover timing. Whether a `Modal` shows is the app's decision, so the app owns
 `open`.
 
+`TextArea` breaks rows only at newlines and clips long lines unless `.wrap = .words`. Then it
+wraps at spaces and between CJK characters, and breaks a word wider than the area between
+characters. Arrow keys, Home and End, Cmd+Left and Cmd+Right, clicks, and drags follow the
+visual rows, as in a macOS text view; double and triple clicks still select the whole word
+and paragraph. `rows` sets the visible rows; with `rows_max`, the area grows from `rows` to
+`rows_max` rows with its content and then scrolls, as a chat composer does:
+
+```zig
+            TextArea{
+                .key = "composer",
+                .bind = &state.draft,
+                .width = null,
+                .rows = 1,
+                .rows_max = 8,
+                .wrap = .words,
+            },
+```
+
+A wrapping area keeps one row mark per text byte, so each area slot reserves
+`limits.text.area.bytes_max + 1` more bytes. An edit rewraps only the paragraphs it touches;
+a width or font change rewraps the whole text once. An area with `width = null` wraps to
+its width from the previous frame, so after a resize its rows settle one frame later. A
+composition in progress is drawn on its row unwrapped until it is committed.
+
 `Select` and `RadioGroup` take a fixed list and a root method. The method receives a `u32`
 position in that fixed list or an enum tag in declaration order, optionally followed by
 `*gooey.Effects`. `selected` is still a position. From `nested_overlay.zig`:
