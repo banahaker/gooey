@@ -9622,7 +9622,7 @@ fn textPoint(app: *TextSelectApp, content: []const u8, offset: u32) struct { x: 
     unreachable;
 }
 
-fn selectKey(app: *TextSelectApp, now: *u64, key: gooey.input.KeyCode, command: bool) void {
+fn selectKey(app: anytype, now: *u64, key: gooey.input.KeyCode, command: bool) void {
     app.window.queue.push(.{ .input = .{ .key_down = chord(key, .{
         .cmd = command and builtin.os.tag == .macos,
         .ctrl = command and builtin.os.tag != .macos,
@@ -9831,4 +9831,104 @@ fn nodeBoundsOfText(app: *TextSelectApp, content: []const u8) internals.records.
         return .{ .x = box.x, .y = box.y, .width = box.width, .height = box.height };
     }
     unreachable;
+}
+
+const ScrollSelectApp = gooey.App(struct {}, scrollSelectRender, .{
+    .keymap = gooey.keymaps.text_default,
+    .title = "Scroll select",
+    .width = 300,
+    .height = 200,
+    .limits = .small,
+});
+
+const scroll_select_lines = [_][]const u8{
+    "line zero", "line one", "line two", "line three", "line four", "line five",
+};
+
+fn scrollSelectRender(cx: *Cx) void {
+    cx.render(ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .height = .{ .grow = 1 } } }, .{
+        ui.box(.{ .key = .{ .name = "log" }, .style = .{
+            .width = .{ .grow = 1 },
+            .height = .{ .fixed = 60 },
+            .scroll = .{},
+        } }, .{
+            ui.text(scroll_select_lines[0], .{ .selectable = true }),
+            ui.text(scroll_select_lines[1], .{ .selectable = true }),
+            ui.text(scroll_select_lines[2], .{ .selectable = true }),
+            ui.text(scroll_select_lines[3], .{ .selectable = true }),
+            ui.text(scroll_select_lines[4], .{ .selectable = true }),
+            ui.text(scroll_select_lines[5], .{ .selectable = true }),
+        }),
+        ui.rich(&.{
+            .{ .text = "plain " },
+            .{ .text = "bold", .weight = .bold },
+            .{ .text = " tail" },
+        }, .{ .selectable = true }),
+    }));
+}
+
+fn scrollTextPoint(app: anytype, content: []const u8, offset: u32) ?struct { x: f32, y: f32 } {
+    const frame = app.window.rendered();
+    for (frame.text_hits[0..frame.text_hit_count]) |*hit| {
+        if (!std.mem.eql(u8, frame.text(hit.text).?, content)) continue;
+        for (frame.textLines(hit)) |*line| {
+            for (frame.textStops(line)) |stop| {
+                if (stop.offset == offset) return .{ .x = stop.x, .y = line.top + hit.pitch / 2 };
+            }
+        }
+    }
+    return null;
+}
+
+// Goal: selection works in a scroll box and across a rich text's spans. Method: select a
+// word, scroll it out of the box's view, and copy it; select a word that scrolled into
+// view at its new place; drag across a bold span and copy the bytes on both sides.
+test "a selection survives scrolling, maps scrolled points, and crosses rich spans" {
+    const app = try testing.allocator.create(ScrollSelectApp);
+    defer testing.allocator.destroy(app);
+    try app.initHeadless(testing.allocator, testing.io, .{ .scale_factor = 1 });
+    defer app.deinitHeadless();
+    var clipboard: RecordingClipboard = .{};
+    app.window.clipboard.service = .{
+        .context = &clipboard,
+        .read = RecordingClipboard.read,
+        .write = RecordingClipboard.write,
+    };
+    var now: u64 = 0;
+    app.tick(now);
+    const one = scrollTextPoint(app, "line one", 6).?;
+    pushPointer(app, .down, one.x, one.y, 2, false);
+    pushPointer(app, .up, one.x, one.y, 2, false);
+    now += 1;
+    app.tick(now);
+
+    const direction: f32 = if (internals.window.wheel_delta_inverted) -1 else 1;
+    app.window.queue.push(.{ .input = .{ .scroll = .{
+        .position = .{ .x = one.x, .y = one.y },
+        .delta = .{ .x = 0, .y = 80 * direction },
+        .modifiers = .{},
+    } } });
+    now += 1;
+    app.tick(now);
+    const five = scrollTextPoint(app, "line five", 6).?;
+    try testing.expect(five.y < 60);
+    const moved = scrollTextPoint(app, "line one", 6);
+    if (moved) |point| try testing.expect(point.y < one.y);
+    selectKey(app, &now, .c, true);
+    try testing.expectEqualStrings("one", clipboard.written());
+
+    pushPointer(app, .down, five.x, five.y, 2, false);
+    pushPointer(app, .up, five.x, five.y, 2, false);
+    selectKey(app, &now, .c, true);
+    try testing.expectEqualStrings("five", clipboard.written());
+
+    const rich = "plain bold tail";
+    const from = scrollTextPoint(app, rich, 2).?;
+    const to = scrollTextPoint(app, rich, 9).?;
+    pushPointer(app, .down, from.x, from.y, 1, false);
+    pushPointer(app, .drag, to.x, to.y, 0, false);
+    pushPointer(app, .up, to.x, to.y, 1, false);
+    selectKey(app, &now, .c, true);
+    try testing.expectEqualStrings("ain bol", clipboard.written());
+    try testing.expectEqual(internals.lifecycle.Lifecycle.running, app.guard.lifecycle);
 }
