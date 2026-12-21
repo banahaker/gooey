@@ -481,10 +481,15 @@ fn performKeyEquivalent(self: objc.c.id, _: objc.c.SEL, event_id: objc.c.id) cal
     const key_code = event.msgSend(u16, "keyCode", .{});
     const modifier_flags = event.msgSend(c_ulong, "modifierFlags", .{});
     const mods = parseModifiers(modifier_flags);
+    const key = input.KeyCode.from(key_code);
 
-    if (mods.cmd) {
+    // AppKit sends Ctrl+Tab (and Ctrl+Shift+Tab) as a key equivalent, never to keyDown:;
+    // unclaimed, NSWindow uses it to move between key views. Other Ctrl chords keep
+    // going through keyDown: (text input and the input method see them there).
+    const ctrl_tab = mods.ctrl and !mods.cmd and key == .tab;
+    if (mods.cmd or ctrl_tab) {
         const key_event = input.KeyEvent{
-            .key = input.KeyCode.from(key_code),
+            .key = key,
             .modifiers = mods,
             .characters = null,
             .characters_ignoring_modifiers = null,
