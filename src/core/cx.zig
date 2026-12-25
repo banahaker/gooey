@@ -445,6 +445,7 @@ pub const Cx = opaque {
         node.on_context_menu = handlerIndex(frame, box.on_context_menu);
         node.on_key = handlerIndex(frame, box.on_key);
         node.on_pointer_drag = handlerIndex(frame, box.on_pointer_drag);
+        node.on_wheel = handlerIndex(frame, box.on_wheel);
         node.on_gesture = handlerIndex(frame, box.on_gesture);
         if (box.draggable) |source| {
             assert(source.type_id != 0);
@@ -463,8 +464,8 @@ pub const Cx = opaque {
         node.cursor = box.style.cursor;
         node.hit = box.key != null or scroll_handle != null or box.focusable or
             box.on_click != null or box.on_click_outside != null or box.on_key != null or
-            box.on_context_menu != null or box.key_context != null or box.actions.len > 0 or
-            box.style.cursor != null;
+            box.on_context_menu != null or box.on_wheel != null or box.key_context != null or
+            box.actions.len > 0 or box.style.cursor != null;
         if (box.a11y) |*a11y| {
             node.a11y = copyA11y(frame, a11y, window.limits.a11y.value_bytes_max);
         }
@@ -1026,6 +1027,7 @@ fn addNode(window: *Window, kind: window_mod.NodeKind, node_id: ElementId) u32 {
         .on_context_menu = index_none,
         .on_key = index_none,
         .on_pointer_drag = index_none,
+        .on_wheel = index_none,
         .on_gesture = index_none,
         .drag_type = 0,
         .drag_payload = 0,

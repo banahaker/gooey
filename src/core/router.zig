@@ -1406,6 +1406,9 @@ fn wheel(window: *Window, event: *const input.InputEvent, point: Point) void {
                 return;
             }
         }
+        if (frame.handlerAt(record.on_wheel)) |handler| {
+            if (invoke(window, handler, event, null, record.id)) return;
+        }
         if (record.scroll) {
             if (scrollBox(window, record.id, &event.scroll)) return;
         }

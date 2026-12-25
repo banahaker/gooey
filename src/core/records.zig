@@ -184,6 +184,7 @@ pub const HitRecord = struct {
     on_context_menu: u32,
     on_key: u32,
     on_pointer_drag: u32,
+    on_wheel: u32,
     on_gesture: u32,
     drag_type: usize,
     drag_payload: u64,

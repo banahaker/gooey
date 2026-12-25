@@ -13,6 +13,7 @@ pub fn Modal(comptime Child: type) type {
         child: Child,
         on_close: ?Handler = null,
         close_on_backdrop: bool = true,
+        top_offset: ?f32 = null,
         backdrop: Color = Color.rgba(0, 0, 0, 0.5),
         content_max_width: ?f32 = 500,
         content_padding: f32 = 24,
@@ -41,7 +42,8 @@ pub fn Modal(comptime Child: type) type {
                     .width = .{ .grow = 1 },
                     .height = .{ .grow = 1 },
                     .background = .{ .rgba = self.backdrop },
-                    .alignment = .center,
+                    .padding = if (self.top_offset) |offset| .{ .top = offset } else .zero,
+                    .alignment = if (self.top_offset != null) .{ .main = .start, .cross = .center } else .center,
                 },
                 .a11y = .{
                     .role = .dialog,
