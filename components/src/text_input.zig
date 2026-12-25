@@ -19,6 +19,8 @@ pub const TextInput = struct {
     padding: ?f32 = null,
     border_width: f32 = 1,
     border_color: ?Color = null,
+    transparent: bool = false,
+    focus_ring: bool = true,
     accessible_name: ?[]const u8 = null,
     accessible_description: ?[]const u8 = null,
 
@@ -68,6 +70,7 @@ pub const TextInput = struct {
         cx.render(ui.box(.{
             .key = key,
             .focusable = true,
+            .focus_ring = self.focus_ring,
             .on_key = cx.on(InputEngine.onKey, .{ .entity = handle }),
             .on_pointer_drag = cx.on(InputEngine.onPointerDrag, .{ .entity = handle }),
             .key_context = gooey.keymaps.context_input,
@@ -110,11 +113,11 @@ pub const TextInput = struct {
             .width = if (self.width) |width| .{ .fixed = width } else .{ .grow = 1 },
             .height = .{ .fixed = height },
             .padding = .symmetric(inset_x, inset_y),
-            .background = .{ .rgba = options.colors.background },
-            .border = if (border_color) |color|
+            .background = if (self.transparent) null else .{ .rgba = options.colors.background },
+            .border = if (self.border_width > 0) (if (border_color) |color|
                 .{ .width = self.border_width, .color = .{ .rgba = color } }
             else
-                null,
+                null) else null,
             .corner_radius = .all(metrics.radius),
             .cursor = .text,
         };

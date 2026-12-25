@@ -80,6 +80,7 @@ pub const Node = struct {
     depth: u8,
     child_count: u32,
     focusable: bool,
+    focus_ring: bool,
     tab_stop: bool,
     hit: bool,
     pointer: bool,

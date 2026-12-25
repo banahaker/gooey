@@ -402,7 +402,7 @@ fn emitFragment(window: *Window, layers_open: *LayerQueue, root: *const LayerRoo
                 emitAppearance(window, node, bounds, clip);
                 hit_scope[depth] = emitHit(window, node, clips.clipped(bounds), hit);
                 const takes_focus = node.focusable or window.isKeyboardDropTarget(node.id);
-                if (window.focus_visible and takes_focus and window.isFocused(node.id)) {
+                if (window.focus_visible and takes_focus and node.focus_ring and window.isFocused(node.id)) {
                     ring = focusRing(window, &clips, bounds, node.corners);
                 }
                 if (node.kind == .paint) {
@@ -784,9 +784,6 @@ fn checkClipDepth(window: *const Window, depth: u32) void {
 
 const scrollbar_room = window_mod.ScrollState.scrollbar_room;
 const scrollbar_radius: f32 = 4;
-const scrollbar_track_color = Color{ .r = 0, .g = 0, .b = 0, .a = 0.05 };
-const scrollbar_thumb_color = Color{ .r = 0, .g = 0, .b = 0, .a = 0.3 };
-const scrollbar_thumb_drag_color = Color{ .r = 0, .g = 0, .b = 0, .a = 0.5 };
 
 fn finishScroll(
     window: *Window,
@@ -827,16 +824,20 @@ fn emitScrollbar(window: *Window, track: Rect, thumb: Rect, dragged: bool) void 
     assert(thumb.height <= track.height);
     const corners = records.Corners.all(scrollbar_radius);
     const frame = window.built();
+    const ink = window.theme.text;
+    const track_color = ink.withAlpha(0.03);
+    const thumb_color = ink.withAlpha(if (window.theme.isDark()) 0.24 else 0.22);
+    const drag_color = ink.withAlpha(0.45);
     frame.appendPaint(.{ .quad = .{
         .bounds = track,
-        .fill = scrollbar_track_color,
+        .fill = track_color,
         .border = .none,
         .corners = corners,
         .blur = 0,
     } });
     frame.appendPaint(.{ .quad = .{
         .bounds = thumb,
-        .fill = if (dragged) scrollbar_thumb_drag_color else scrollbar_thumb_color,
+        .fill = if (dragged) drag_color else thumb_color,
         .border = .none,
         .corners = corners,
         .blur = 0,
@@ -1433,7 +1434,10 @@ const TextRuns = struct {
         const size: f32 = @floatFromInt(self.node.font_size);
         assert(size > 0);
         assert(metrics.point_size > 0);
-        return top + metrics.ascender * size / metrics.point_size;
+        const scale = size / metrics.point_size;
+        const natural = metrics.line_height * scale;
+        const leading = @max(0, self.pitch - natural) * 0.5;
+        return top + leading + metrics.ascender * scale;
     }
 };
 

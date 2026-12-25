@@ -25,6 +25,7 @@ pub const TextArea = struct {
     wrap: Wrap = .none,
     padding: f32 = 8,
     border_width: f32 = 1,
+    focus_ring: bool = true,
 
     pub const Wrap = enum { none, words };
 
@@ -60,6 +61,7 @@ pub const TextArea = struct {
         cx.render(ui.box(.{
             .key = key,
             .focusable = true,
+            .focus_ring = self.focus_ring,
             .on_key = cx.on(AreaEngine.onKey, .{ .entity = handle }),
             .key_context = gooey.keymaps.context_area,
             .actions = &engine_actions,
@@ -299,6 +301,7 @@ pub const CodeEditor = struct {
     rows: ?u16 = 10,
     padding: f32 = 8,
     border_width: f32 = 1,
+    focus_ring: bool = true,
     show_line_numbers: bool = true,
     gutter_width: f32 = 50,
     show_status_bar: bool = true,

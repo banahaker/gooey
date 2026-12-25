@@ -491,7 +491,7 @@ fn renderGlyphInternal(
     const padding: u32 = 2;
     const padding_f: f32 = @floatFromInt(padding);
 
-    if (glyph_metrics.width < 1 or glyph_metrics.height < 1) {
+    if (glyph_metrics.width <= 0 or glyph_metrics.height <= 0) {
         return RasterizedGlyph{
             .width = 0,
             .height = 0,
@@ -535,8 +535,8 @@ fn renderGlyphInternal(
 
     ct.CGContextSetAllowsAntialiasing(context, true);
     ct.CGContextSetShouldAntialias(context, true);
-    ct.CGContextSetAllowsFontSmoothing(context, true);
-    ct.CGContextSetShouldSmoothFonts(context, true);
+    ct.CGContextSetAllowsFontSmoothing(context, false);
+    ct.CGContextSetShouldSmoothFonts(context, false);
     ct.CGContextSetGrayFillColor(context, 1.0, 1.0);
     ct.CGContextSetAllowsFontSubpixelPositioning(context, true);
     ct.CGContextSetShouldSubpixelPositionFonts(context, true);

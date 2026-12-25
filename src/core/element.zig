@@ -267,6 +267,7 @@ pub const Box = struct {
     style: Style = .{},
     layer: ?Layer = null,
     focusable: bool = false,
+    focus_ring: bool = true,
     tab_stop: bool = true,
     key_context: ?KeyContext = null,
     on_click: ?Handler = null,

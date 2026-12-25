@@ -1754,9 +1754,10 @@ fn scrollMouse(app: anytype, now: *u64, event: gooey.input.InputEvent) void {
 
 fn thumbDragged(app: *ScrollApp) bool {
     const frame = app.window.rendered();
+    const text = app.window.theme.text;
     for (frame.paint[0..frame.paint_count]) |record| {
         if (record != .quad) continue;
-        if (record.quad.fill.a == 0.5 and record.quad.fill.r == 0) return true;
+        if (record.quad.fill.a == 0.45 and record.quad.fill.r == text.r) return true;
     }
     return false;
 }
@@ -3112,7 +3113,7 @@ test "wrapped text draws one run per line, pitched and aligned like its layout b
     try testing.expectEqual(@as(u32, 5), lineStarts(&app.window, &starts));
     const reference = starts[4];
     const expected_x = [_]f32{ 20.5, 76, 42, 2.25 };
-    const expected_y = [_]f32{ -60, -42, -24, -12 };
+    const expected_y = [_]f32{ -57, -39, -24, -12 };
     for (starts[0..4], expected_x, expected_y) |start, x, y| {
         try testing.expectApproxEqAbs(x, start.x - reference.x, 1);
         try testing.expectApproxEqAbs(y, start.y - reference.y, 1);
